@@ -14,7 +14,7 @@ Add the dependency to `mach.toml`:
 ```toml
 [dep.json]
 git = "https://github.com/briar-systems/mach-json"
-ref = "branch/dev"
+version = "^0.1.1"
 ```
 
 Then import each module by its source path in the package:
