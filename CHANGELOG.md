@@ -9,6 +9,21 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- Arrays and objects are built through `array_append`, `object_append`, `object_set` and `reserve`, which own the storage's growth and layout, and the `make_*`, `array_init` and `object_init` constructors are forwarded from the library surface (#37).
+- `value_kind` reads a value's kind (#37).
+
+### Changed
+
+- **Breaking:** `make_bool` takes `bool` instead of `u8` (#37).
+- **Breaking:** `value_find` takes the key as bytes plus a length, `value_find(v, key, key_len)`, since a JSON key can hold NUL. The null-terminated form is gone (#37).
+- **Breaking:** `Value`'s fields are documented as the library's layout, not its interface. Read a value through the `value_*` accessors, since the fields may change in any release (#37).
+- Parsing and writing cost less: values are built once instead of zero-filled and refilled, each array and object is allocated once at its exact length, and `write_value` hands its writer large staged writes with plain bytes in runs. On the LangArena JSON benchmarks, Generate drops from 4.85s to 2.65s, ParseDom from 1.44s to 0.86s and ParseMapping from 3.59s to 2.12s (#38).
+- `write_value` writes through its writer in pieces of up to 4 KiB, and a failure still reports exactly the bytes the writer took (#38).
+
 ## [0.1.3] - 2026-12-11
 
 ### Changed
