@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
+### Changed
+
+- `Value` holds one payload selected by its kind, 32 bytes instead of 80, and an object keeps each key with its value in one block, so it costs one allocation instead of three. The accessors and builders keep their signatures and their results on a value of another kind. On the LangArena JSON benchmarks, user-mode instructions drop by 18% for Generate (30.78G to 25.29G), 15% for ParseDom (12.43G to 10.52G) and 15% for ParseMapping (31.02G to 26.23G), and cycles by 36%, 14% and 16% (#41).
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
