@@ -12,6 +12,9 @@ use json.stream.put_f64;
 use json.stream.put_i64;
 use json.value.ARRAY;
 use json.value.BOOL;
+use json.value.Items;
+use json.value.Member;
+use json.value.Members;
 use json.value.NULL;
 use json.value.NUMBER;
 use json.value.OBJECT;
@@ -85,19 +88,19 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     if (v.kind == NULL) { ret put(e, "null", 4); }
 
     if (v.kind == BOOL) {
-        if (v.bool_val != 0) { ret put(e, "true", 4); }
+        if (v.flag != 0) { ret put(e, "true", 4); }
         ret put(e, "false", 5);
     }
 
     if (v.kind == NUMBER) {
-        if (v.is_float != 0) { ret put_f64(e, v.float_val); }
-        ret put_i64(e, v.num_val);
+        if (v.flag != 0) { ret put_f64(e, v.data.float); }
+        ret put_i64(e, v.data.int);
     }
 
     if (v.kind == STRING) {
         val err_open: err[WriteError] = put_byte(e, '"');
         if (sel err_open.err) { ret err_open; }
-        val err_body: err[WriteError] = escape_bytes(e, ESCAPE_VERBATIM, v.str_val::*u8, v.str_len);
+        val err_body: err[WriteError] = escape_bytes(e, ESCAPE_VERBATIM, v.data.text.at::*u8, v.data.text.len);
         if (sel err_body.err) { ret err_body; }
         ret put_byte(e, '"');
     }
@@ -105,13 +108,14 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     if (v.kind == ARRAY) {
         val err_open: err[WriteError] = put_byte(e, '[');
         if (sel err_open.err) { ret err_open; }
-        var i: usize = 0;
-        for (i < v.count) {
+        val items: Items = v.data.items;
+        var i:     usize = 0;
+        for (i < items.count) {
             if (i > 0) {
                 val err_sep: err[WriteError] = put_byte(e, ',');
                 if (sel err_sep.err) { ret err_sep; }
             }
-            val err_elem: err[WriteError] = emit_value(e, ?v.children[i]);
+            val err_elem: err[WriteError] = emit_value(e, ?items.at[i]);
             if (sel err_elem.err) { ret err_elem; }
             i = i + 1;
         }
@@ -121,19 +125,21 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     if (v.kind == OBJECT) {
         val err_open: err[WriteError] = put_byte(e, '{');
         if (sel err_open.err) { ret err_open; }
-        var i: usize = 0;
-        for (i < v.count) {
+        val members: Members = v.data.members;
+        var i:       usize   = 0;
+        for (i < members.count) {
+            val m: *Member = ?members.at[i];
             if (i > 0) {
                 val err_sep: err[WriteError] = put_byte(e, ',');
                 if (sel err_sep.err) { ret err_sep; }
             }
             val err_put_byte: err[WriteError] = put_byte(e, '"');
             if (sel err_put_byte.err) { ret err_put_byte; }
-            val err_key: err[WriteError] = escape_bytes(e, ESCAPE_VERBATIM, v.keys[i]::*u8, v.keys_len[i]);
+            val err_key: err[WriteError] = escape_bytes(e, ESCAPE_VERBATIM, m.key::*u8, m.key_len);
             if (sel err_key.err) { ret err_key; }
             val err_colon: err[WriteError] = put(e, "\":", 2);
             if (sel err_colon.err) { ret err_colon; }
-            val err_elem: err[WriteError] = emit_value(e, ?v.children[i]);
+            val err_elem: err[WriteError] = emit_value(e, ?m.v);
             if (sel err_elem.err) { ret err_elem; }
             i = i + 1;
         }
@@ -179,9 +185,13 @@ $if (capability.HOSTED) {
     #[testing]
     use json.value.reserve;
     #[testing]
+    use json.value.value_count;
+    #[testing]
     use json.value.value_find;
     #[testing]
     use json.value.value_number;
+    #[testing]
+    use json.value.value_string;
     use std.allocator;
     use std.allocator.page;
     use std.allocator.testing;
@@ -230,8 +240,10 @@ $if (capability.HOSTED) {
         val res_string: res[Value, JsonError] = parse(?buf[0], sn, ?a);
         if (sel res_string.err) { ret 2; }
         val sv: Value = res_string.ok;
-        if (sv.kind != STRING)                                       { ret 3; }
-        if (!decode_check(sv.str_val::*u8, sv.str_len, ?raw[0], 11)) { ret 4; }
+        if (sv.kind != STRING) { ret 3; }
+        var svn: usize = 0;
+        val svp: *u8   = value_string(?sv, ?svn);
+        if (!decode_check(svp, svn, ?raw[0], 11)) { ret 4; }
 
         var keyraw:     [3]u8                = [3]u8{'a', '"', 'b'};
         var o:          Value                = object_init();
@@ -242,7 +254,7 @@ $if (capability.HOSTED) {
         val res_parse: res[Value, JsonError] = parse(?buf[0], on, ?a);
         if (sel res_parse.err) { ret 6; }
         val rv: Value = res_parse.ok;
-        if (rv.kind != OBJECT || rv.count != 1) { ret 7; }
+        if (rv.kind != OBJECT || value_count(?rv) != 1) { ret 7; }
         ret 0;
     }
 
@@ -367,8 +379,8 @@ $if (capability.HOSTED) {
         if (!bytes_are(?buf[0], m, "{\"a\":1.5,\"b\":null,\"a\":0,\"c\":null}")) { ret 6; }
 
         val err_room: err[allocator.Error] = reserve(a, ?o, 32);
-        if (sel err_room.err)            { ret 7; }
-        if (o.cap != 32 || o.count != 4) { ret 8; }
+        if (sel err_room.err)                                 { ret 7; }
+        if (o.data.members.cap != 32 || value_count(?o) != 4) { ret 8; }
         val k: usize = emit(?o, ?buf[0], 64);
         if (k != m || !bytes_are(?buf[0], k, "{\"a\":1.5,\"b\":null,\"a\":0,\"c\":null}")) { ret 9; }
 

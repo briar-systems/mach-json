@@ -1,7 +1,6 @@
 # the parsed value tree and the accessors over it
 
 use std.allocator;
-use std.memory.raw_copy;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -19,50 +18,106 @@ pub val STRING: Kind = 3;
 pub val ARRAY:  Kind = 4;
 pub val OBJECT: Kind = 5;
 
+# a string's bytes
+# ---
+# at:  the first byte, not null-terminated
+# len: the byte length
+pub rec Span {
+    at:  str;
+    len: usize;
+}
+
+# an array's elements
+# ---
+# at:    the elements, nil until the first
+# count: the elements in use
+# cap:   the elements the storage holds
+pub rec Items {
+    at:    *Value;
+    count: usize;
+    cap:   usize;
+}
+
+# an object's members, each key beside its value in one block
+# ---
+# at:    the members, nil until the first
+# count: the members in use
+# cap:   the members the storage holds
+pub rec Members {
+    at:    *Member;
+    count: usize;
+    cap:   usize;
+}
+
+# what a value holds, read through the case its kind selects
+# ---
+# int:     an integer NUMBER
+# float:   a float NUMBER
+# text:    a STRING
+# items:   an ARRAY
+# members: an OBJECT
+pub uni Payload {
+    int:     i64;
+    float:   f64;
+    text:    Span;
+    items:   Items;
+    members: Members;
+}
+
 # a JSON value, parsed or built
 #
 # the fields are the library's layout, not its interface, and may change in
 # any release: read a value through the value_* accessors, build one with the
 # make_* constructors and the append and set functions, and release it with
 # dnit.
+#
+# a parsed string's text is the RAW on-wire bytes between the quotes, escapes
+# intact and pointing into the input (use value_string_decode for logical
+# bytes). object keys point into the input the same way.
 # ---
-# kind:      type discriminator (NULL, BOOL, NUMBER, STRING, ARRAY, OBJECT)
-# bool_val:  boolean value (1 = true, 0 = false) when kind == BOOL
-# is_float:  for a NUMBER, 1 if parsed as a float (had a fraction or exponent),
-#            else 0 (an integer); selects num_val vs float_val
-# num_val:   integer value when kind == NUMBER and is_float == 0
-# float_val: float value when kind == NUMBER and is_float == 1
-# str_val:   pointer into original input when kind == STRING; the RAW on-wire
-#            bytes with escapes intact (use value_string_decode for logical bytes)
-# str_len:   byte length of string (not null-terminated)
-# children:  heap-allocated array of child Values (ARRAY or OBJECT)
-# keys:      heap-allocated array of key strings (OBJECT only, parallel with children;
-#            pointers into the original input, not null-terminated)
-# keys_len:  heap-allocated array of key byte lengths (parallel with keys)
-# count:     number of children/keys
-# cap:       allocated capacity of children/keys arrays
+# kind: type discriminator (NULL, BOOL, NUMBER, STRING, ARRAY, OBJECT)
+# flag: for a BOOL, 1 if true; for a NUMBER, 1 if parsed as a float (had a
+#       fraction or exponent), selecting data.float over data.int
+# data: the payload kind selects
 pub rec Value {
-    kind:      Kind;
-    bool_val:  u8;
-    is_float:  u8;
-    num_val:   i64;
-    float_val: f64;
-    str_val:   str;
-    str_len:   usize;
-    children:  *Value;
-    keys:      *str;
-    keys_len:  *usize;
-    count:     usize;
-    cap:       usize;
+    kind: Kind;
+    flag: u8;
+    data: Payload;
+}
+
+# an object member: its value and the key it is stored under
+# ---
+# v:       the member's value
+# key:     the key bytes, not null-terminated
+# key_len: the key's byte length
+pub rec Member {
+    v:       Value;
+    key:     str;
+    key_len: usize;
+}
+
+# whether a value owns container storage dnit must walk
+fun is_container(v: *Value) bool {
+    ret v.kind == ARRAY || v.kind == OBJECT;
+}
+
+# keep the first refusal of a release that goes on past it
+fun note(failed: *bool, cause: *allocator.Error, e: err[allocator.Error]) {
+    if (sel e.err) {
+        if (!@failed) {
+            @failed = true;
+            @cause  = e.err;
+        }
+    }
 }
 
 # release the container storage under a value, leaving the value empty
 #
-# walks arrays and objects to any depth and returns every children, keys and
-# keys_len buffer to the allocator the tree was parsed with. scalars and
-# strings own nothing (a string points into the caller's input). every buffer
-# is released even when one refusal is reported; the first refusal is the
-# outcome. a released value is empty, so a second dnit is a no-op.
+# walks arrays and objects to any depth and returns every element and member
+# block to the allocator the tree was parsed with. scalars and strings own
+# nothing (a string points into the caller's input). every block is released
+# even when one refusal is reported; the first refusal is the outcome. a
+# released value is empty, so a second dnit is a no-op.
 # ---
 # alloc: the allocator the tree was parsed with
 # v:     the value whose storage to release
@@ -71,117 +126,74 @@ pub fun dnit(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
     var failed: bool = false;
     var cause:  allocator.Error;
 
-    var i: usize = 0;
-    for (i < v.count) {
-        val child: *Value = ?v.children[i];
-        i = i + 1;
-        # scalars own nothing, so only containers are walked
-        if (child.count == 0 && child.cap == 0) { cnt; }
-        val err_child: err[allocator.Error] = dnit(alloc, child);
-        if (sel err_child.err) {
-            if (!failed) {
-                failed = true;
-                cause  = err_child.err;
-            }
+    if (v.kind == ARRAY) {
+        val items: Items = v.data.items;
+        var i:     usize = 0;
+        for (i < items.count) {
+            val child: *Value = ?items.at[i];
+            if (is_container(child)) { note(?failed, ?cause, dnit(alloc, child)); }
+            i = i + 1;
         }
+        if (items.cap > 0) { note(?failed, ?cause, allocator.deallocate[Value](alloc, items.at, items.cap)); }
+        v.data.items = Items{};
+    }
+    or (v.kind == OBJECT) {
+        val members: Members = v.data.members;
+        var i:       usize   = 0;
+        for (i < members.count) {
+            val child: *Value = ?members.at[i].v;
+            if (is_container(child)) { note(?failed, ?cause, dnit(alloc, child)); }
+            i = i + 1;
+        }
+        if (members.cap > 0) { note(?failed, ?cause, allocator.deallocate[Member](alloc, members.at, members.cap)); }
+        v.data.members = Members{};
     }
 
-    if (v.cap > 0) {
-        val err_deallocate: err[allocator.Error] = allocator.deallocate[Value](alloc, v.children, v.cap);
-        if (sel err_deallocate.err) {
-            if (!failed) {
-                failed = true;
-                cause  = err_deallocate.err;
-            }
-        }
-        if (v.keys != nil) {
-            val err_deallocate: err[allocator.Error] = allocator.deallocate[str](alloc, v.keys, v.cap);
-            if (sel err_deallocate.err) {
-                if (!failed) {
-                    failed = true;
-                    cause  = err_deallocate.err;
-                }
-            }
-            val err_deallocate_alloc: err[allocator.Error] = allocator.deallocate[usize](alloc, v.keys_len, v.cap);
-            if (sel err_deallocate_alloc.err) {
-                if (!failed) {
-                    failed = true;
-                    cause  = err_deallocate_alloc.err;
-                }
-            }
-        }
-    }
-
-    v.children = nil;
-    v.keys     = nil;
-    v.keys_len = nil;
-    v.count    = 0;
-    v.cap      = 0;
     if (failed) { ret err[allocator.Error].err{cause}; }
     ret err[allocator.Error].ok{};
 }
 
 # grow a container's storage to hold cap members
 #
-# the children, and for an object the keys and key lengths, move to storage of
-# exactly cap entries, the children through the allocator's reallocate so they
-# can grow in place. a refusal leaves the value exactly as it was. a container
-# already holding cap or more is left alone.
+# the storage moves through the allocator's reallocate, so it can grow in
+# place. a refusal leaves the value exactly as it was. a container already
+# holding cap or more is left alone.
 # ---
 # alloc: the allocator the container's storage comes from
 # v:     an array or object
 # cap:   the members the storage must hold
 # ret:   ok, or the allocator's refusal
 pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocator.Error] {
-    if (cap <= v.cap) { ret err[allocator.Error].ok{}; }
-
-    var keys: *str   = nil;
-    var lens: *usize = nil;
-    if (v.kind == OBJECT) {
-        val res_keys: res[*str, allocator.Error] = allocator.allocate[str](alloc, cap);
-        if (sel res_keys.err) { ret err[allocator.Error].err{res_keys.err}; }
-        val res_lens: res[*usize, allocator.Error] = allocator.allocate[usize](alloc, cap);
-        if (sel res_lens.err) {
-            allocator.deallocate[str](alloc, res_keys.ok, cap);
-            ret err[allocator.Error].err{res_lens.err};
-        }
-        keys = res_keys.ok;
-        lens = res_lens.ok;
+    if (v.kind == ARRAY) {
+        val old: usize = v.data.items.cap;
+        if (cap <= old) { ret err[allocator.Error].ok{}; }
+        var moved: res[*Value, allocator.Error];
+        if (old == 0)      { moved = allocator.allocate[Value](alloc, cap); }
+        or                 { moved = allocator.reallocate[Value](alloc, v.data.items.at, old, cap); }
+        if (sel moved.err) { ret err[allocator.Error].err{moved.err}; }
+        v.data.items.at  = moved.ok;
+        v.data.items.cap = cap;
+        ret err[allocator.Error].ok{};
     }
-
-    var moved: res[*Value, allocator.Error];
-    if (v.cap == 0) { moved = allocator.allocate[Value](alloc, cap); }
-    or              { moved = allocator.reallocate[Value](alloc, v.children, v.cap, cap); }
-    if (sel moved.err) {
-        if (keys != nil) {
-            allocator.deallocate[usize](alloc, lens, cap);
-            allocator.deallocate[str](alloc, keys, cap);
-        }
-        ret err[allocator.Error].err{moved.err};
-    }
-
-    if (keys != nil && v.cap > 0) {
-        raw_copy(keys::ptr, v.keys::ptr, v.count * $size_of(str));
-        raw_copy(lens::ptr, v.keys_len::ptr, v.count * $size_of(usize));
-        allocator.deallocate[usize](alloc, v.keys_len, v.cap);
-        allocator.deallocate[str](alloc, v.keys, v.cap);
-    }
-    v.children = moved.ok;
-    if (keys != nil) {
-        v.keys     = keys;
-        v.keys_len = lens;
-    }
-    v.cap = cap;
+    if (v.kind != OBJECT) { ret err[allocator.Error].ok{}; }
+    val old: usize = v.data.members.cap;
+    if (cap <= old) { ret err[allocator.Error].ok{}; }
+    var moved: res[*Member, allocator.Error];
+    if (old == 0)      { moved = allocator.allocate[Member](alloc, cap); }
+    or                 { moved = allocator.reallocate[Member](alloc, v.data.members.at, old, cap); }
+    if (sel moved.err) { ret err[allocator.Error].err{moved.err}; }
+    v.data.members.at  = moved.ok;
+    v.data.members.cap = cap;
     ret err[allocator.Error].ok{};
 }
 
 # room for one more member, doubling the storage when it is full
-fun reserve_one(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
-    if (v.count < v.cap) { ret err[allocator.Error].ok{}; }
-    var cap: usize = v.cap * 2;
-    if (v.cap == 0)  { cap = 4; }
-    or (cap < v.cap) { ret err[allocator.Error].err{allocator.Error.overflow{}}; }
-    ret reserve(alloc, v, cap);
+fun reserve_one(alloc: *allocator.Allocator, v: *Value, count: usize, cap: usize) err[allocator.Error] {
+    if (count < cap) { ret err[allocator.Error].ok{}; }
+    var grown: usize = cap * 2;
+    if (cap == 0)    { grown = 4; }
+    or (grown < cap) { ret err[allocator.Error].err{allocator.Error.overflow{}}; }
+    ret reserve(alloc, v, grown);
 }
 
 # append an element to an array
@@ -195,10 +207,10 @@ fun reserve_one(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
 # child: the element
 # ret:   ok, or the allocator's refusal
 pub fun array_append(alloc: *allocator.Allocator, v: *Value, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(alloc, v);
+    val err_room: err[allocator.Error] = reserve_one(alloc, v, v.data.items.count, v.data.items.cap);
     if (sel err_room.err) { ret err_room; }
-    v.children[v.count] = child;
-    v.count             = v.count + 1;
+    v.data.items.at[v.data.items.count] = child;
+    v.data.items.count                  = v.data.items.count + 1;
     ret err[allocator.Error].ok{};
 }
 
@@ -214,12 +226,10 @@ pub fun array_append(alloc: *allocator.Allocator, v: *Value, child: Value) err[a
 # child:   the member's value
 # ret:     ok, or the allocator's refusal
 pub fun object_append(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(alloc, v);
+    val err_room: err[allocator.Error] = reserve_one(alloc, v, v.data.members.count, v.data.members.cap);
     if (sel err_room.err) { ret err_room; }
-    v.children[v.count] = child;
-    v.keys[v.count]     = key;
-    v.keys_len[v.count] = key_len;
-    v.count             = v.count + 1;
+    v.data.members.at[v.data.members.count] = Member{v: child, key: key, key_len: key_len};
+    v.data.members.count                    = v.data.members.count + 1;
     ret err[allocator.Error].ok{};
 }
 
@@ -238,8 +248,9 @@ pub fun object_append(alloc: *allocator.Allocator, v: *Value, key: str, key_len:
 pub fun object_set(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
     val index: opt[usize] = find_index(v, key, key_len);
     if (sel index.none) { ret object_append(alloc, v, key, key_len, child); }
-    val err_old: err[allocator.Error] = dnit(alloc, ?v.children[index.some]);
-    v.children[index.some] = child;
+    val slot:    *Value               = ?v.data.members.at[index.some].v;
+    val err_old: err[allocator.Error] = dnit(alloc, slot);
+    @slot = child;
     ret err_old;
 }
 
@@ -290,9 +301,9 @@ pub fun value_is_object(v: *Value) bool {
 
 # get the boolean value
 # ---
-# ret: true if bool_val is nonzero
+# ret: true for a true BOOL, false for anything else
 pub fun value_bool(v: *Value) bool {
-    ret v.bool_val != 0;
+    ret v.kind == BOOL && v.flag != 0;
 }
 
 # whether a NUMBER value was parsed as a float
@@ -300,24 +311,27 @@ pub fun value_bool(v: *Value) bool {
 # true for a number with a fraction or exponent, false for an integer-looking
 # number; selects whether to read it with value_float or value_number.
 pub fun value_is_float(v: *Value) bool {
-    ret v.kind == NUMBER && v.is_float != 0;
+    ret v.kind == NUMBER && v.flag != 0;
 }
 
 # get the integer value of an integer NUMBER
 #
 # meaningful when the number was parsed as an integer (value_is_float is false);
-# read a float number with value_float.
+# read a float number with value_float. anything else reads as 0.
 pub fun value_number(v: *Value) i64 {
-    ret v.num_val;
+    if (v.kind != NUMBER || v.flag != 0) { ret 0; }
+    ret v.data.int;
 }
 
 # get the value of a NUMBER as a 64-bit float
 #
 # returns the float value for a number parsed as a float, or the integer value
 # widened to f64 for an integer number, so it is defined for any NUMBER.
+# anything else reads as 0.
 pub fun value_float(v: *Value) f64 {
-    if (v.is_float != 0) { ret v.float_val; }
-    ret v.num_val::f64;
+    if (v.kind != NUMBER) { ret 0.0; }
+    if (v.flag != 0)      { ret v.data.float; }
+    ret v.data.int::f64;
 }
 
 # get the raw string pointer and length
@@ -326,16 +340,25 @@ pub fun value_float(v: *Value) f64 {
 # intact and zero-copy into the input (parse "a\nb" yields the 4 bytes a \ n b);
 # use value_string_decode to resolve the escapes into logical bytes.
 # ---
-# len: receives the byte length of the string
-# ret: pointer to the first byte of the raw string content
+# len: receives the byte length of the string, 0 when v is not a string
+# ret: pointer to the first byte of the raw string content, nil when v is not
+#      a string
 pub fun value_string(v: *Value, len: *usize) *u8 {
-    @len = v.str_len;
-    ret v.str_val::*u8;
+    if (v.kind != STRING) {
+        @len = 0;
+        ret nil;
+    }
+    @len = v.data.text.len;
+    ret v.data.text.at::*u8;
 }
 
 # get the number of children (array elements or object entries)
+#
+# 0 for a scalar.
 pub fun value_count(v: *Value) usize {
-    ret v.count;
+    if (v.kind == ARRAY)  { ret v.data.items.count; }
+    if (v.kind == OBJECT) { ret v.data.members.count; }
+    ret 0;
 }
 
 # get an array element or object value by index
@@ -343,10 +366,11 @@ pub fun value_count(v: *Value) usize {
 # the pointer borrows the tree and expires with dnit.
 # ---
 # index: zero-based index
-# ret:   the child Value, or none past the last child
+# ret:   the child Value, or none past the last child or when v is a scalar
 pub fun value_get(v: *Value, index: usize) opt[*Value] {
-    if (index >= v.count) { ret opt[*Value].none{}; }
-    ret opt[*Value].some{?v.children[index]};
+    if (v.kind == ARRAY && index < v.data.items.count)    { ret opt[*Value].some{?v.data.items.at[index]}; }
+    if (v.kind == OBJECT && index < v.data.members.count) { ret opt[*Value].some{?v.data.members.at[index].v}; }
+    ret opt[*Value].none{};
 }
 
 # get an object key by index
@@ -357,8 +381,8 @@ pub fun value_get(v: *Value, index: usize) opt[*Value] {
 # index: zero-based index
 # ret:   the key, or none past the last entry or when v is not an object
 pub fun value_key(v: *Value, index: usize) opt[str] {
-    if (v.kind != OBJECT || index >= v.count) { ret opt[str].none{}; }
-    ret opt[str].some{v.keys[index]};
+    if (v.kind != OBJECT || index >= v.data.members.count) { ret opt[str].none{}; }
+    ret opt[str].some{v.data.members.at[index].key};
 }
 
 # get the byte length of an object key by index
@@ -366,8 +390,8 @@ pub fun value_key(v: *Value, index: usize) opt[str] {
 # index: zero-based index
 # ret:   key length in bytes, or 0 if out of bounds
 pub fun value_key_len(v: *Value, index: usize) usize {
-    if (v.kind != OBJECT || index >= v.count) { ret 0; }
-    ret v.keys_len[index];
+    if (v.kind != OBJECT || index >= v.data.members.count) { ret 0; }
+    ret v.data.members.at[index].key_len;
 }
 
 # find the first object member under a key (linear search)
@@ -383,14 +407,16 @@ pub fun value_find(v: *Value, key: str, key_len: usize) opt[*Value] {
     if (v.kind != OBJECT) { ret opt[*Value].none{}; }
     val index: opt[usize] = find_index(v, key, key_len);
     if (sel index.none) { ret opt[*Value].none{}; }
-    ret opt[*Value].some{?v.children[index.some]};
+    ret opt[*Value].some{?v.data.members.at[index.some].v};
 }
 
-# the index of the first member under key
+# the index of the first member of an object under key
 fun find_index(v: *Value, key: str, key_len: usize) opt[usize] {
-    var i: usize = 0;
-    for (i < v.count) {
-        if (span_equals(v.keys[i], v.keys_len[i], key, key_len)) { ret opt[usize].some{i}; }
+    val members: Members = v.data.members;
+    var i:       usize   = 0;
+    for (i < members.count) {
+        val m: *Member = ?members.at[i];
+        if (span_equals(m.key, m.key_len, key, key_len)) { ret opt[usize].some{i}; }
         i = i + 1;
     }
     ret opt[usize].none{};
@@ -405,17 +431,17 @@ pub fun make_null() Value {
 # ---
 # b: 1 for true, 0 for false
 pub fun make_bool(b: bool) Value {
-    ret Value{kind: BOOL, bool_val: b::u8};
+    ret Value{kind: BOOL, flag: b::u8};
 }
 
 # an integer number value
 pub fun make_number(n: i64) Value {
-    ret Value{kind: NUMBER, num_val: n};
+    ret Value{kind: NUMBER, data: Payload{int: n}};
 }
 
 # a float number value
 pub fun make_float(f: f64) Value {
-    ret Value{kind: NUMBER, is_float: 1, float_val: f};
+    ret Value{kind: NUMBER, flag: 1, data: Payload{float: f}};
 }
 
 # a string value over bytes the caller keeps alive
@@ -426,7 +452,7 @@ pub fun make_float(f: f64) Value {
 # s:    the string bytes, not null-terminated
 # slen: their byte length
 pub fun make_string(s: str, slen: usize) Value {
-    ret Value{kind: STRING, str_val: s, str_len: slen};
+    ret Value{kind: STRING, data: Payload{text: Span{at: s, len: slen}}};
 }
 
 # an empty array, filled with array_append

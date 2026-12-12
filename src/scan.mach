@@ -2,9 +2,12 @@
 
 use json.error.JsonError;
 use json.value.BOOL;
+use json.value.Member;
 use json.value.NULL;
 use json.value.NUMBER;
+use json.value.Payload;
 use json.value.STRING;
+use json.value.Span;
 use json.value.Value;
 use std.allocator;
 use std.text.parse.ParseError;
@@ -17,19 +20,8 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 
-# a member the parser has read and not yet placed in its container
-# ---
-# v:       the member
-# key:     its key when the container is an object, raw bytes in the input
-# key_len: the key's byte length
-pub rec Entry {
-    v:       Value;
-    key:     str;
-    key_len: usize;
-}
-
 # the parser's cursor, and the stack every open container gathers its members on
-# until it closes and can allocate exactly
+# until it closes and can allocate exactly; an array's members carry no key
 # ---
 # src:   the input
 # len:   the input's byte length
@@ -43,7 +35,7 @@ pub rec Parser {
     len:   usize;
     pos:   usize;
     alloc: *allocator.Allocator;
-    stack: *Entry;
+    stack: *Member;
     top:   usize;
     cap:   usize;
 }
@@ -79,7 +71,7 @@ pub fun parse_bool(p: *Parser, out: *Value) err[JsonError] {
             ret syntax_at(p.pos);
         }
         p.pos = p.pos + 4;
-        @out  = Value{kind: BOOL, bool_val: 1};
+        @out  = Value{kind: BOOL, flag: 1};
         ret err[JsonError].ok{};
     }
 
@@ -88,7 +80,7 @@ pub fun parse_bool(p: *Parser, out: *Value) err[JsonError] {
         ret syntax_at(p.pos);
     }
     p.pos = p.pos + 5;
-    @out  = Value{kind: BOOL, bool_val: 0};
+    @out  = Value{kind: BOOL};
     ret err[JsonError].ok{};
 }
 
@@ -147,13 +139,13 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
             # refusal here names the span it could not read
             ret syntax_at(start);
         }
-        @out = Value{kind: NUMBER, is_float: 1, float_val: res_parse_f64_len.ok};
+        @out = Value{kind: NUMBER, flag: 1, data: Payload{float: res_parse_f64_len.ok}};
         ret err[JsonError].ok{};
     }
 
     if (neg) { n = 0 - n; }
 
-    @out = Value{kind: NUMBER, num_val: n};
+    @out = Value{kind: NUMBER, data: Payload{int: n}};
     ret err[JsonError].ok{};
 }
 
@@ -191,6 +183,6 @@ pub fun parse_string(p: *Parser, out: *Value) err[JsonError] {
     var slen:     usize;
     val err_scan: err[JsonError] = scan_string(p, ?s, ?slen);
     if (sel err_scan.err) { ret err_scan; }
-    @out = Value{kind: STRING, str_val: s, str_len: slen};
+    @out = Value{kind: STRING, data: Payload{text: Span{at: s, len: slen}}};
     ret err[JsonError].ok{};
 }
