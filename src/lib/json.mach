@@ -70,6 +70,7 @@ fwd json.value.object_set;
 fwd json.value.reserve;
 fwd json.parse.parse;
 fwd json.value.dnit;
+fwd json.value.value_kind;
 fwd json.value.value_is_null;
 fwd json.value.value_is_bool;
 fwd json.value.value_is_number;

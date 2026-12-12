@@ -253,6 +253,11 @@ fun span_equals(a: str, alen: usize, b: str, blen: usize) bool {
     ret true;
 }
 
+# the kind of a value: NULL, BOOL, NUMBER, STRING, ARRAY or OBJECT
+pub fun value_kind(v: *Value) Kind {
+    ret v.kind;
+}
+
 # check if a value is null
 pub fun value_is_null(v: *Value) bool {
     ret v.kind == NULL;
