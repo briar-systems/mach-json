@@ -6,13 +6,14 @@ use json.scan.parse_bool;
 use json.scan.parse_null;
 use json.scan.parse_number;
 use json.scan.parse_string;
+use json.scan.scan_string;
 use json.scan.skip_ws;
 use json.scan.syntax_at;
+use json.value.ARRAY;
+use json.value.Kind;
 use json.value.OBJECT;
 use json.value.Value;
-use json.value.array_init;
 use json.value.dnit;
-use json.value.object_init;
 use std.allocator;
 use std.memory.raw_copy;
 use std.system.capability;
@@ -34,209 +35,202 @@ pub val MAX_DEPTH: usize = 128;
 #
 # the tree's container storage comes from `alloc`; release it with dnit. a
 # parse that fails part way releases everything it acquired before reporting.
+# every array and object is allocated once, at its exact length, when it closes.
 # ---
 # src:     pointer to JSON source bytes
 # src_len: length of source in bytes
 # alloc:   allocator for array/object storage
 # ret:     root Value on success, or the failure
 pub fun parse(src: *u8, src_len: usize, alloc: *allocator.Allocator) res[Value, JsonError] {
-    var p: Parser;
-    p.src   = src;
-    p.len   = src_len;
-    p.pos   = 0;
-    p.alloc = alloc;
-
-    skip_ws(?p);
-    val res_parse_value: res[Value, JsonError] = parse_value(?p, 0);
-    if (sel res_parse_value.err) { ret res_parse_value; }
-
-    skip_ws(?p);
-    if (p.pos < p.len) {
-        var root: Value = res_parse_value.ok;
-        dnit(alloc, ?root);
-        ret res[Value, JsonError].err{JsonError.syntax{p.pos}};
-    }
-
-    ret res_parse_value;
+    var p:         Parser         = Parser{src: src, len: src_len, alloc: alloc};
+    var root:      Value;
+    val err_parse: err[JsonError] = parse_document(?p, ?root);
+    release_stack(?p);
+    if (sel err_parse.err) { ret res[Value, JsonError].err{err_parse.err}; }
+    ret res[Value, JsonError].ok{root};
 }
 
-fun parse_value(p: *Parser, depth: usize) res[Value, JsonError] {
+fun parse_document(p: *Parser, root: *Value) err[JsonError] {
+    val err_push: err[JsonError] = push(p);
+    if (sel err_push.err) { ret err_push; }
+    skip_ws(p);
+    val err_value: err[JsonError] = parse_value(p, 0, 0);
+    if (sel err_value.err) { ret err_value; }
+    @root = p.vals[0];
+
+    skip_ws(p);
+    if (p.pos < p.len) {
+        dnit(p.alloc, root);
+        ret syntax_at(p.pos);
+    }
+    ret err[JsonError].ok{};
+}
+
+# parse the value at the cursor into stack entry at
+#
+# entries are addressed by index, since a nested container may move the stack.
+fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
     skip_ws(p);
     if (p.pos >= p.len) { ret syntax_at(p.pos); }
 
     val c: u8 = p.src[p.pos];
 
-    if (c == 'n')                           { ret parse_null(p); }
-    if (c == 't' || c == 'f')               { ret parse_bool(p); }
-    if (c == '"')                           { ret parse_string(p); }
-    if (c == '[')                           { ret parse_array(p, depth + 1); }
-    if (c == '{')                           { ret parse_object(p, depth + 1); }
-    if (c == '-' || (c >= '0' && c <= '9')) { ret parse_number(p); }
+    if (c == 'n')                           { ret parse_null(p, ?p.vals[at]); }
+    if (c == 't' || c == 'f')               { ret parse_bool(p, ?p.vals[at]); }
+    if (c == '"')                           { ret parse_string(p, ?p.vals[at]); }
+    if (c == '[')                           { ret parse_container(p, depth + 1, at, ARRAY); }
+    if (c == '{')                           { ret parse_container(p, depth + 1, at, OBJECT); }
+    if (c == '-' || (c >= '0' && c <= '9')) { ret parse_number(p, ?p.vals[at]); }
 
     ret syntax_at(p.pos);
 }
 
-# double the children array (and, for an object, the parallel key arrays)
-#
-# a refused acquisition leaves the value exactly as it was; a growth that is
-# refused part way releases what it acquired first.
-fun grow(p: *Parser, v: *Value) err[JsonError] {
-    var new_cap: usize = v.cap * 2;
-    if (v.cap == 0)      { new_cap = 4; }
-    or (new_cap < v.cap) { ret err[JsonError].err{JsonError.alloc{allocator.Error.overflow{}}}; }
-
-    val res_allocate: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, new_cap);
-    if (sel res_allocate.err) { ret err[JsonError].err{JsonError.alloc{res_allocate.err}}; }
-    val new_children: *Value = res_allocate.ok;
-
-    var new_keys: *str   = nil;
-    var new_lens: *usize = nil;
-    if (v.kind == OBJECT) {
-        val res_allocate: res[*str, allocator.Error] = allocator.allocate[str](p.alloc, new_cap);
-        if (sel res_allocate.err) {
-            allocator.deallocate[Value](p.alloc, new_children, new_cap);
-            ret err[JsonError].err{JsonError.alloc{res_allocate.err}};
+# claim the next stack entry, doubling the stack when it is full
+fun push(p: *Parser) err[JsonError] {
+    if (p.top == p.cap) {
+        var cap: usize = p.cap * 2;
+        if (p.cap == 0)  { cap = 16; }
+        or (cap < p.cap) { ret err[JsonError].err{JsonError.alloc{allocator.Error.overflow{}}}; }
+        val res_vals: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, cap);
+        if (sel res_vals.err) { ret err[JsonError].err{JsonError.alloc{res_vals.err}}; }
+        val res_keys: res[*str, allocator.Error] = allocator.allocate[str](p.alloc, cap);
+        if (sel res_keys.err) {
+            allocator.deallocate[Value](p.alloc, res_vals.ok, cap);
+            ret err[JsonError].err{JsonError.alloc{res_keys.err}};
         }
-        new_keys = res_allocate.ok;
-
-        val res_allocate_alloc: res[*usize, allocator.Error] = allocator.allocate[usize](p.alloc, new_cap);
-        if (sel res_allocate_alloc.err) {
-            allocator.deallocate[str](p.alloc, new_keys, new_cap);
-            allocator.deallocate[Value](p.alloc, new_children, new_cap);
-            ret err[JsonError].err{JsonError.alloc{res_allocate_alloc.err}};
+        val res_lens: res[*usize, allocator.Error] = allocator.allocate[usize](p.alloc, cap);
+        if (sel res_lens.err) {
+            allocator.deallocate[str](p.alloc, res_keys.ok, cap);
+            allocator.deallocate[Value](p.alloc, res_vals.ok, cap);
+            ret err[JsonError].err{JsonError.alloc{res_lens.err}};
         }
-        new_lens = res_allocate_alloc.ok;
+        if (p.top > 0) {
+            raw_copy(res_vals.ok::ptr, p.vals::ptr, p.top * $size_of(Value));
+            raw_copy(res_keys.ok::ptr, p.keys::ptr, p.top * $size_of(str));
+            raw_copy(res_lens.ok::ptr, p.lens::ptr, p.top * $size_of(usize));
+        }
+        release_stack(p);
+        p.vals = res_vals.ok;
+        p.keys = res_keys.ok;
+        p.lens = res_lens.ok;
+        p.cap  = cap;
     }
-
-    if (v.count > 0) {
-        raw_copy(new_children::ptr, v.children::ptr, v.count * $size_of(Value));
-        if (v.kind == OBJECT) {
-            raw_copy(new_keys::ptr, v.keys::ptr, v.count * $size_of(str));
-            raw_copy(new_lens::ptr, v.keys_len::ptr, v.count * $size_of(usize));
-        }
-    }
-    if (v.cap > 0) {
-        allocator.deallocate[Value](p.alloc, v.children, v.cap);
-        if (v.kind == OBJECT) {
-            allocator.deallocate[str](p.alloc, v.keys, v.cap);
-            allocator.deallocate[usize](p.alloc, v.keys_len, v.cap);
-        }
-    }
-
-    v.children = new_children;
-    v.keys     = new_keys;
-    v.keys_len = new_lens;
-    v.cap      = new_cap;
+    p.top = p.top + 1;
     ret err[JsonError].ok{};
 }
 
-# release a container built part way and report the failure
-fun abandon(p: *Parser, v: *Value, e: JsonError) res[Value, JsonError] {
-    dnit(p.alloc, v);
-    ret res[Value, JsonError].err{e};
+fun release_stack(p: *Parser) {
+    if (p.cap == 0) { ret; }
+    allocator.deallocate[Value](p.alloc, p.vals, p.cap);
+    allocator.deallocate[str](p.alloc, p.keys, p.cap);
+    allocator.deallocate[usize](p.alloc, p.lens, p.cap);
 }
 
-fun parse_array(p: *Parser, depth: usize) res[Value, JsonError] {
-    if (depth > MAX_DEPTH) { ret res[Value, JsonError].err{JsonError.depth{p.pos}}; }
+# release the members gathered above base and report the failure
+fun abandon(p: *Parser, base: usize, e: JsonError) err[JsonError] {
+    var i: usize = base;
+    for (i < p.top) {
+        dnit(p.alloc, ?p.vals[i]);
+        i = i + 1;
+    }
+    p.top = base;
+    ret err[JsonError].err{e};
+}
+
+# move the members gathered above base into storage of their exact count, as
+# the container at stack entry at
+fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
+    val n: usize = p.top - base;
+    var v: Value = Value{kind: kind};
+    if (n > 0) {
+        val res_children: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, n);
+        if (sel res_children.err) { ret abandon(p, base, JsonError.alloc{res_children.err}); }
+        v.children = res_children.ok;
+        v.count    = n;
+        v.cap      = n;
+        if (kind == OBJECT) {
+            val res_keys: res[*str, allocator.Error] = allocator.allocate[str](p.alloc, n);
+            if (sel res_keys.err) {
+                allocator.deallocate[Value](p.alloc, v.children, n);
+                ret abandon(p, base, JsonError.alloc{res_keys.err});
+            }
+            val res_lens: res[*usize, allocator.Error] = allocator.allocate[usize](p.alloc, n);
+            if (sel res_lens.err) {
+                allocator.deallocate[str](p.alloc, res_keys.ok, n);
+                allocator.deallocate[Value](p.alloc, v.children, n);
+                ret abandon(p, base, JsonError.alloc{res_lens.err});
+            }
+            v.keys     = res_keys.ok;
+            v.keys_len = res_lens.ok;
+        }
+        raw_copy(v.children::ptr, (?p.vals[base])::ptr, n * $size_of(Value));
+        if (kind == OBJECT) {
+            raw_copy(v.keys::ptr, (?p.keys[base])::ptr, n * $size_of(str));
+            raw_copy(v.keys_len::ptr, (?p.lens[base])::ptr, n * $size_of(usize));
+        }
+    }
+    p.top      = base;
+    p.vals[at] = v;
+    ret err[JsonError].ok{};
+}
+
+# parse an array or object, its members gathered on the stack until it closes
+fun parse_container(p: *Parser, depth: usize, at: usize, kind: Kind) err[JsonError] {
+    if (depth > MAX_DEPTH) { ret err[JsonError].err{JsonError.depth{p.pos}}; }
+    var closer: u8 = ']';
+    if (kind == OBJECT) { closer = '}'; }
     p.pos = p.pos + 1;
-    var v: Value = array_init();
+    val base: usize = p.top;
 
     skip_ws(p);
-    if (p.pos < p.len && p.src[p.pos] == ']') {
+    if (p.pos < p.len && p.src[p.pos] == closer) {
         p.pos = p.pos + 1;
-        ret res[Value, JsonError].ok{v};
+        ret close(p, base, at, kind);
     }
 
     for (p.pos < p.len) {
-        val res_elem: res[Value, JsonError] = parse_value(p, depth);
-        if (sel res_elem.err) { ret abandon(p, ?v, res_elem.err); }
-
-        if (v.count >= v.cap) {
-            val err_grow: err[JsonError] = grow(p, ?v);
-            if (sel err_grow.err) {
-                var orphan: Value = res_elem.ok;
-                dnit(p.alloc, ?orphan);
-                ret abandon(p, ?v, err_grow.err);
-            }
-        }
-        v.children[v.count] = res_elem.ok;
-        v.count             = v.count + 1;
-
-        skip_ws(p);
-        if (p.pos >= p.len) { ret abandon(p, ?v, JsonError.syntax{p.pos}); }
-        if (p.src[p.pos] == ']') {
+        var key:     str;
+        var key_len: usize;
+        if (kind == OBJECT) {
+            skip_ws(p);
+            if (p.pos >= p.len || p.src[p.pos] != '"') { ret abandon(p, base, JsonError.syntax{p.pos}); }
+            val err_key: err[JsonError] = scan_string(p, ?key, ?key_len);
+            if (sel err_key.err) { ret abandon(p, base, err_key.err); }
+            skip_ws(p);
+            if (p.pos >= p.len || p.src[p.pos] != ':') { ret abandon(p, base, JsonError.syntax{p.pos}); }
             p.pos = p.pos + 1;
-            ret res[Value, JsonError].ok{v};
-        }
-        if (p.src[p.pos] != ',') { ret abandon(p, ?v, JsonError.syntax{p.pos}); }
-        p.pos = p.pos + 1;
-    }
-
-    ret abandon(p, ?v, JsonError.syntax{p.pos});
-}
-
-fun parse_object(p: *Parser, depth: usize) res[Value, JsonError] {
-    if (depth > MAX_DEPTH) { ret res[Value, JsonError].err{JsonError.depth{p.pos}}; }
-    p.pos = p.pos + 1;
-    var v: Value = object_init();
-
-    skip_ws(p);
-    if (p.pos < p.len && p.src[p.pos] == '}') {
-        p.pos = p.pos + 1;
-        ret res[Value, JsonError].ok{v};
-    }
-
-    for (p.pos < p.len) {
-        skip_ws(p);
-        if (p.pos >= p.len || p.src[p.pos] != '"') { ret abandon(p, ?v, JsonError.syntax{p.pos}); }
-
-        val res_key: res[Value, JsonError] = parse_string(p);
-        if (sel res_key.err) { ret abandon(p, ?v, res_key.err); }
-        val key_val: Value = res_key.ok;
-
-        skip_ws(p);
-        if (p.pos >= p.len || p.src[p.pos] != ':') { ret abandon(p, ?v, JsonError.syntax{p.pos}); }
-        p.pos = p.pos + 1;
-
-        val res_parse_value: res[Value, JsonError] = parse_value(p, depth);
-        if (sel res_parse_value.err) { ret abandon(p, ?v, res_parse_value.err); }
-
-        if (v.count >= v.cap) {
-            val err_grow: err[JsonError] = grow(p, ?v);
-            if (sel err_grow.err) {
-                var orphan: Value = res_parse_value.ok;
-                dnit(p.alloc, ?orphan);
-                ret abandon(p, ?v, err_grow.err);
-            }
         }
 
-        v.keys[v.count]     = key_val.str_val;
-        v.keys_len[v.count] = key_val.str_len;
-        v.children[v.count] = res_parse_value.ok;
-        v.count             = v.count + 1;
+        val err_push: err[JsonError] = push(p);
+        if (sel err_push.err) { ret abandon(p, base, err_push.err); }
+        val slot:       usize          = p.top - 1;
+        val err_member: err[JsonError] = parse_value(p, depth, slot);
+        if (sel err_member.err) {
+            # the member released whatever it acquired, so only its siblings remain
+            p.top = slot;
+            ret abandon(p, base, err_member.err);
+        }
+        p.keys[slot] = key;
+        p.lens[slot] = key_len;
 
         skip_ws(p);
-        if (p.pos >= p.len) { ret abandon(p, ?v, JsonError.syntax{p.pos}); }
-        if (p.src[p.pos] == '}') {
+        if (p.pos >= p.len) { ret abandon(p, base, JsonError.syntax{p.pos}); }
+        if (p.src[p.pos] == closer) {
             p.pos = p.pos + 1;
-            ret res[Value, JsonError].ok{v};
+            ret close(p, base, at, kind);
         }
-        if (p.src[p.pos] != ',') { ret abandon(p, ?v, JsonError.syntax{p.pos}); }
+        if (p.src[p.pos] != ',') { ret abandon(p, base, JsonError.syntax{p.pos}); }
         p.pos = p.pos + 1;
     }
 
-    ret abandon(p, ?v, JsonError.syntax{p.pos});
+    ret abandon(p, base, JsonError.syntax{p.pos});
 }
 
 $if (capability.HOSTED) {
     #[testing]
     use json.decode.value_string_decode;
     #[testing]
-    use json.value.ARRAY;
-    #[testing]
     use json.value.BOOL;
-    #[testing]
-    use json.value.Kind;
     #[testing]
     use json.value.NULL;
     #[testing]
@@ -406,11 +400,11 @@ $if (capability.HOSTED) {
         ret 0;
     }
 
-    # a document whose containers all grow past their first capacity, so every
-    # acquisition site (children, keys, key lengths, and their regrowth) is hit
+    # a document that hits every acquisition site: children, keys and key
+    # lengths, and an array long enough that the parser's stack grows
     #[testing]
     fun growth_doc() str {
-        ret "{\"a\":[1,2,3,4,5,6],\"b\":{\"x\":1,\"y\":2,\"z\":3,\"w\":4,\"v\":5},\"c\":\"s\",\"d\":null,\"e\":true}";
+        ret "{\"a\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20],\"b\":{\"x\":1,\"y\":2,\"z\":3,\"w\":4,\"v\":5},\"c\":\"s\",\"d\":null,\"e\":true}";
     }
 
     # a parse followed by dnit leaves the allocator exactly where it started, and

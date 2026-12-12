@@ -66,14 +66,17 @@ pub fun dnit(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
 
     var i: usize = 0;
     for (i < v.count) {
-        val err_child: err[allocator.Error] = dnit(alloc, ?v.children[i]);
+        val child: *Value = ?v.children[i];
+        i = i + 1;
+        # scalars own nothing, so only containers are walked
+        if (child.count == 0 && child.cap == 0) { cnt; }
+        val err_child: err[allocator.Error] = dnit(alloc, child);
         if (sel err_child.err) {
             if (!failed) {
                 failed = true;
                 cause  = err_child.err;
             }
         }
-        i = i + 1;
     }
 
     if (v.cap > 0) {
@@ -253,60 +256,29 @@ pub fun value_find(v: *Value, key: str) opt[*Value] {
 }
 
 pub fun make_null() Value {
-    var v: Value;
-    v.kind      = NULL;
-    v.bool_val  = 0;
-    v.is_float  = 0;
-    v.num_val   = 0;
-    v.float_val = 0.0;
-    v.str_val   = nil;
-    v.str_len   = 0;
-    v.children  = nil;
-    v.keys      = nil;
-    v.keys_len  = nil;
-    v.count     = 0;
-    v.cap       = 0;
-    ret v;
+    ret Value{kind: NULL};
 }
 
 pub fun make_bool(b: u8) Value {
-    var v: Value = make_null();
-    v.kind     = BOOL;
-    v.bool_val = b;
-    ret v;
+    ret Value{kind: BOOL, bool_val: b};
 }
 
 pub fun make_number(n: i64) Value {
-    var v: Value = make_null();
-    v.kind    = NUMBER;
-    v.num_val = n;
-    ret v;
+    ret Value{kind: NUMBER, num_val: n};
 }
 
 pub fun make_float(f: f64) Value {
-    var v: Value = make_null();
-    v.kind      = NUMBER;
-    v.is_float  = 1;
-    v.float_val = f;
-    ret v;
+    ret Value{kind: NUMBER, is_float: 1, float_val: f};
 }
 
 pub fun make_string(s: str, slen: usize) Value {
-    var v: Value = make_null();
-    v.kind    = STRING;
-    v.str_val = s;
-    v.str_len = slen;
-    ret v;
+    ret Value{kind: STRING, str_val: s, str_len: slen};
 }
 
 pub fun array_init() Value {
-    var v: Value = make_null();
-    v.kind = ARRAY;
-    ret v;
+    ret Value{kind: ARRAY};
 }
 
 pub fun object_init() Value {
-    var v: Value = make_null();
-    v.kind = OBJECT;
-    ret v;
+    ret Value{kind: OBJECT};
 }
