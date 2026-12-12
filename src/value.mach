@@ -1,11 +1,13 @@
 # the parsed value tree and the accessors over it
 
 use std.allocator;
+use std.memory.raw_copy;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 
@@ -17,7 +19,12 @@ pub val STRING: Kind = 3;
 pub val ARRAY:  Kind = 4;
 pub val OBJECT: Kind = 5;
 
-# a parsed JSON value
+# a JSON value, parsed or built
+#
+# the fields are the library's layout, not its interface, and may change in
+# any release: read a value through the value_* accessors, build one with the
+# make_* constructors and the append and set functions, and release it with
+# dnit.
 # ---
 # kind:      type discriminator (NULL, BOOL, NUMBER, STRING, ARRAY, OBJECT)
 # bool_val:  boolean value (1 = true, 0 = false) when kind == BOOL
@@ -112,6 +119,143 @@ pub fun dnit(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
     v.cap      = 0;
     if (failed) { ret err[allocator.Error].err{cause}; }
     ret err[allocator.Error].ok{};
+}
+
+# grow a container's storage to hold cap members
+#
+# the children, and for an object the keys and key lengths, move to storage of
+# exactly cap entries, the children through the allocator's reallocate so they
+# can grow in place. a refusal leaves the value exactly as it was. a container
+# already holding cap or more is left alone.
+# ---
+# alloc: the allocator the container's storage comes from
+# v:     an array or object
+# cap:   the members the storage must hold
+# ret:   ok, or the allocator's refusal
+pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocator.Error] {
+    if (cap <= v.cap) { ret err[allocator.Error].ok{}; }
+
+    var keys: *str   = nil;
+    var lens: *usize = nil;
+    if (v.kind == OBJECT) {
+        val res_keys: res[*str, allocator.Error] = allocator.allocate[str](alloc, cap);
+        if (sel res_keys.err) { ret err[allocator.Error].err{res_keys.err}; }
+        val res_lens: res[*usize, allocator.Error] = allocator.allocate[usize](alloc, cap);
+        if (sel res_lens.err) {
+            allocator.deallocate[str](alloc, res_keys.ok, cap);
+            ret err[allocator.Error].err{res_lens.err};
+        }
+        keys = res_keys.ok;
+        lens = res_lens.ok;
+    }
+
+    var moved: res[*Value, allocator.Error];
+    if (v.cap == 0) { moved = allocator.allocate[Value](alloc, cap); }
+    or              { moved = allocator.reallocate[Value](alloc, v.children, v.cap, cap); }
+    if (sel moved.err) {
+        if (keys != nil) {
+            allocator.deallocate[usize](alloc, lens, cap);
+            allocator.deallocate[str](alloc, keys, cap);
+        }
+        ret err[allocator.Error].err{moved.err};
+    }
+
+    if (keys != nil && v.cap > 0) {
+        raw_copy(keys::ptr, v.keys::ptr, v.count * $size_of(str));
+        raw_copy(lens::ptr, v.keys_len::ptr, v.count * $size_of(usize));
+        allocator.deallocate[usize](alloc, v.keys_len, v.cap);
+        allocator.deallocate[str](alloc, v.keys, v.cap);
+    }
+    v.children = moved.ok;
+    if (keys != nil) {
+        v.keys     = keys;
+        v.keys_len = lens;
+    }
+    v.cap = cap;
+    ret err[allocator.Error].ok{};
+}
+
+# room for one more member, doubling the storage when it is full
+fun reserve_one(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
+    if (v.count < v.cap) { ret err[allocator.Error].ok{}; }
+    var cap: usize = v.cap * 2;
+    if (v.cap == 0)  { cap = 4; }
+    or (cap < v.cap) { ret err[allocator.Error].err{allocator.Error.overflow{}}; }
+    ret reserve(alloc, v, cap);
+}
+
+# append an element to an array
+#
+# the array takes ownership of child, which dnit then releases with the array.
+# a refusal leaves both the array and child as they were, child still the
+# caller's to release.
+# ---
+# alloc: the allocator the array's storage comes from
+# v:     an array, from array_init or parse
+# child: the element
+# ret:   ok, or the allocator's refusal
+pub fun array_append(alloc: *allocator.Allocator, v: *Value, child: Value) err[allocator.Error] {
+    val err_room: err[allocator.Error] = reserve_one(alloc, v);
+    if (sel err_room.err) { ret err_room; }
+    v.children[v.count] = child;
+    v.count             = v.count + 1;
+    ret err[allocator.Error].ok{};
+}
+
+# append a member to an object, after any member with the same key
+#
+# the object takes ownership of child, as array_append, and borrows the key's
+# bytes, which must outlive it. a refusal leaves both as they were.
+# ---
+# alloc:   the allocator the object's storage comes from
+# v:       an object, from object_init or parse
+# key:     the member's key bytes, not null-terminated
+# key_len: the key's byte length
+# child:   the member's value
+# ret:     ok, or the allocator's refusal
+pub fun object_append(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
+    val err_room: err[allocator.Error] = reserve_one(alloc, v);
+    if (sel err_room.err) { ret err_room; }
+    v.children[v.count] = child;
+    v.keys[v.count]     = key;
+    v.keys_len[v.count] = key_len;
+    v.count             = v.count + 1;
+    ret err[allocator.Error].ok{};
+}
+
+# set an object's member under key, replacing the first member with that key
+#
+# a replaced value is released with dnit and its slot keeps its position;
+# otherwise the member is appended. ownership is as object_append.
+# ---
+# alloc:   the allocator the object's storage comes from
+# v:       an object, from object_init or parse
+# key:     the member's key bytes, not null-terminated
+# key_len: the key's byte length
+# child:   the member's value
+# ret:     ok, or the allocator's refusal, from releasing the replaced value or
+#          from growing; child is the object's once a replacement is reached
+pub fun object_set(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
+    val index: opt[usize] = find_index(v, key, key_len);
+    if (sel index.none) { ret object_append(alloc, v, key, key_len, child); }
+    val err_old: err[allocator.Error] = dnit(alloc, ?v.children[index.some]);
+    v.children[index.some] = child;
+    ret err_old;
+}
+
+fun span_equals(a: str, alen: usize, b: str, blen: usize) bool {
+    if (alen != blen) { ret false; }
+    var i: usize = 0;
+    for (i < alen) {
+        if (a[i] != b[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the kind of a value: NULL, BOOL, NUMBER, STRING, ARRAY or OBJECT
+pub fun value_kind(v: *Value) Kind {
+    ret v.kind;
 }
 
 # check if a value is null
@@ -226,59 +370,71 @@ pub fun value_key_len(v: *Value, index: usize) usize {
     ret v.keys_len[index];
 }
 
-# length-bounded comparison of a stored key slice against a
-# null-terminated needle.
-fun key_equals(k: str, klen: usize, key: str) bool {
-    var i: usize = 0;
-    for (i < klen) {
-        if (key[i] == 0 || k[i] != key[i]) { ret false; }
-        i = i + 1;
-    }
-    ret key[klen] == 0;
-}
-
-# find an object value by key name (linear search)
+# find the first object member under a key (linear search)
 #
+# keys are compared as bytes, so a key holding NUL is found like any other.
 # the pointer borrows the tree and expires with dnit.
 # ---
-# key: null-terminated key to search for
-# ret: the Value, or none when no entry has that key or v is not an object
-pub fun value_find(v: *Value, key: str) opt[*Value] {
-    if (v.kind != OBJECT || key == nil) { ret opt[*Value].none{}; }
-    var i: usize = 0;
-    for (i < v.count) {
-        if (key_equals(v.keys[i], v.keys_len[i], key)) {
-            ret opt[*Value].some{?v.children[i]};
-        }
-        i = i + 1;
-    }
-    ret opt[*Value].none{};
+# key:     the key bytes, not null-terminated
+# key_len: the key's byte length
+# ret:     the member's value, or none when no member has that key or v is not
+#          an object
+pub fun value_find(v: *Value, key: str, key_len: usize) opt[*Value] {
+    if (v.kind != OBJECT) { ret opt[*Value].none{}; }
+    val index: opt[usize] = find_index(v, key, key_len);
+    if (sel index.none) { ret opt[*Value].none{}; }
+    ret opt[*Value].some{?v.children[index.some]};
 }
 
+# the index of the first member under key
+fun find_index(v: *Value, key: str, key_len: usize) opt[usize] {
+    var i: usize = 0;
+    for (i < v.count) {
+        if (span_equals(v.keys[i], v.keys_len[i], key, key_len)) { ret opt[usize].some{i}; }
+        i = i + 1;
+    }
+    ret opt[usize].none{};
+}
+
+# a null value
 pub fun make_null() Value {
     ret Value{kind: NULL};
 }
 
-pub fun make_bool(b: u8) Value {
-    ret Value{kind: BOOL, bool_val: b};
+# a boolean value
+# ---
+# b: 1 for true, 0 for false
+pub fun make_bool(b: bool) Value {
+    ret Value{kind: BOOL, bool_val: b::u8};
 }
 
+# an integer number value
 pub fun make_number(n: i64) Value {
     ret Value{kind: NUMBER, num_val: n};
 }
 
+# a float number value
 pub fun make_float(f: f64) Value {
     ret Value{kind: NUMBER, is_float: 1, float_val: f};
 }
 
+# a string value over bytes the caller keeps alive
+#
+# the bytes are borrowed, not copied, and are the logical text the emitter
+# escapes.
+# ---
+# s:    the string bytes, not null-terminated
+# slen: their byte length
 pub fun make_string(s: str, slen: usize) Value {
     ret Value{kind: STRING, str_val: s, str_len: slen};
 }
 
+# an empty array, filled with array_append
 pub fun array_init() Value {
     ret Value{kind: ARRAY};
 }
 
+# an empty object, filled with object_append or object_set
 pub fun object_init() Value {
     ret Value{kind: OBJECT};
 }
