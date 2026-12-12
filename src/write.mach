@@ -155,13 +155,32 @@ $if (capability.HOSTED) {
     #[testing]
     use json.parse.parse_text;
     #[testing]
+    use json.value.array_append;
+    #[testing]
+    use json.value.array_init;
+    #[testing]
+    use json.value.dnit;
+    #[testing]
+    use json.value.make_bool;
+    #[testing]
+    use json.value.make_float;
+    #[testing]
+    use json.value.make_null;
+    #[testing]
     use json.value.make_number;
     #[testing]
     use json.value.make_string;
     #[testing]
+    use json.value.object_append;
+    #[testing]
     use json.value.object_init;
+    #[testing]
+    use json.value.object_set;
+    #[testing]
+    use json.value.reserve;
     use std.allocator;
     use std.allocator.page;
+    use std.allocator.testing;
     use std.types.bool.bool;
     use std.types.bool.false;
     use std.types.string.str;
@@ -208,16 +227,10 @@ $if (capability.HOSTED) {
         if (sv.kind != STRING)                                       { ret 3; }
         if (!decode_check(sv.str_val::*u8, sv.str_len, ?raw[0], 11)) { ret 4; }
 
-        var keyraw:   [3]u8    = [3]u8{'a', '"', 'b'};
-        var keys:     [1]str   = [1]str{((?keyraw[0])::usize)::str};
-        var klens:    [1]usize = [1]usize{3};
-        var children: [1]Value;
-        children[0] = make_number(1);
-        var o: Value = object_init();
-        o.keys     = ?keys[0];
-        o.keys_len = ?klens[0];
-        o.children = ?children[0];
-        o.count    = 1;
+        var keyraw:     [3]u8                = [3]u8{'a', '"', 'b'};
+        var o:          Value                = object_init();
+        val err_member: err[allocator.Error] = object_append(?a, ?o, ((?keyraw[0])::usize)::str, 3, make_number(1));
+        if (sel err_member.err) { ret 8; }
         val on: usize = emit(?o, ?buf[0], 48);
         if (!bytes_are(?buf[0], on, "{\"a\\\"b\":1}")) { ret 5; }
         val res_parse: res[Value, JsonError] = parse(?buf[0], on, ?a);
@@ -236,14 +249,17 @@ $if (capability.HOSTED) {
             long[i] = 'x';
             i       = i + 1;
         }
-        var items: [301]Value;
+        var a: allocator.Allocator;
+        page.make(?a);
+        var arr: Value = array_init();
         i = 0;
-        for (i < 300) {
-            items[i] = make_string("abcdefghij", 10);
-            i        = i + 1;
+        for (i < 301) {
+            var item: Value = make_string("abcdefghij", 10);
+            if (i == 300) { item = make_string(((?long[0])::usize)::str, 5000); }
+            val err_item: err[allocator.Error] = array_append(?a, ?arr, item);
+            if (sel err_item.err) { ret 6; }
+            i = i + 1;
         }
-        items[300] = make_string(((?long[0])::usize)::str, 5000);
-        var arr: Value = Value{kind: ARRAY, children: ?items[0], count: 301};
 
         var want: [9000]u8;
         var n:    usize = 0;
@@ -292,5 +308,89 @@ $if (capability.HOSTED) {
         if (!sel cut.err)                    { ret 4; }
         if (writer.persisted(cut.err) != 99) { ret 5; }
         ret 0;
+    }
+
+    # build {"a":[1,true,"s"],"b":null,"a":0} through the builders into o
+    #[testing]
+    fun build_doc(a: *allocator.Allocator, o: *Value) err[allocator.Error] {
+        var arr:     Value                = array_init();
+        val err_one: err[allocator.Error] = array_append(a, ?arr, make_number(1));
+        if (sel err_one.err) { ret err_one; }
+        val err_two: err[allocator.Error] = array_append(a, ?arr, make_bool(1));
+        if (sel err_two.err) {
+            dnit(a, ?arr);
+            ret err_two;
+        }
+        val err_three: err[allocator.Error] = array_append(a, ?arr, make_string("s", 1));
+        if (sel err_three.err) {
+            dnit(a, ?arr);
+            ret err_three;
+        }
+        val err_a: err[allocator.Error] = object_append(a, o, "a", 1, arr);
+        if (sel err_a.err) {
+            dnit(a, ?arr);
+            ret err_a;
+        }
+        val err_b: err[allocator.Error] = object_append(a, o, "b", 1, make_null());
+        if (sel err_b.err) { ret err_b; }
+        ret object_append(a, o, "a", 1, make_number(0));
+    }
+
+    # a document built through the builders emits as written, object_set
+    # replaces the first member under a key and appends a new key, and dnit
+    # returns every byte
+    test json__builders_make_any_document {
+        var tracker:  testing.Testing;
+        val err_made: err[allocator.Error] = testing.init(?tracker);
+        if (sel err_made.err) { ret 1; }
+        fin { testing.dnit(?tracker); }
+        val a: *allocator.Allocator = testing.allocator_of(?tracker);
+
+        var o:         Value                = object_init();
+        val err_built: err[allocator.Error] = build_doc(a, ?o);
+        if (sel err_built.err) { ret 2; }
+        var buf: [64]u8;
+        val n:   usize = emit(?o, ?buf[0], 64);
+        if (!bytes_are(?buf[0], n, "{\"a\":[1,true,\"s\"],\"b\":null,\"a\":0}")) { ret 3; }
+
+        val err_set: err[allocator.Error] = object_set(a, ?o, "a", 1, make_float(1.5));
+        if (sel err_set.err) { ret 4; }
+        val err_new: err[allocator.Error] = object_set(a, ?o, "c", 1, make_null());
+        if (sel err_new.err) { ret 5; }
+        val m: usize = emit(?o, ?buf[0], 64);
+        if (!bytes_are(?buf[0], m, "{\"a\":1.5,\"b\":null,\"a\":0,\"c\":null}")) { ret 6; }
+
+        val err_room: err[allocator.Error] = reserve(a, ?o, 32);
+        if (sel err_room.err)            { ret 7; }
+        if (o.cap != 32 || o.count != 4) { ret 8; }
+        val k: usize = emit(?o, ?buf[0], 64);
+        if (k != m || !bytes_are(?buf[0], k, "{\"a\":1.5,\"b\":null,\"a\":0,\"c\":null}")) { ret 9; }
+
+        dnit(a, ?o);
+        if (testing.live_count(?tracker) != 0) { ret 10; }
+        ret 0;
+    }
+
+    # each acquisition refused in turn: the builder reports the refusal, leaves
+    # the container as it was, and nothing leaks
+    test json__builders_refuse_cleanly {
+        var ordinal: usize = 1;
+        for (ordinal <= 16) {
+            var tracker:  testing.Testing;
+            val err_made: err[allocator.Error] = testing.init(?tracker);
+            if (sel err_made.err) { ret 1; }
+            testing.fail_at_ordinal(?tracker, ordinal);
+            val a: *allocator.Allocator = testing.allocator_of(?tracker);
+
+            var o:     Value                = object_init();
+            val built: err[allocator.Error] = build_doc(a, ?o);
+            dnit(a, ?o);
+            val leaked: bool = testing.live_count(?tracker) != 0 || testing.double_free_count(?tracker) != 0;
+            testing.dnit(?tracker);
+            if (leaked)       { ret 2; }
+            if (sel built.ok) { ret 0; }
+            ordinal = ordinal + 1;
+        }
+        ret 3;
     }
 }

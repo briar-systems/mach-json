@@ -26,7 +26,7 @@ use json.value;
 use json.write;
 ```
 
-`parse.parse` reads JSON text into a `value.Value` tree, released with `value.dnit`. `write.write_value` and the streaming functions such as `ndjson.object_begin` emit JSON through a `std.io.writer` Writer. The parse error is `json.error.JsonError`.
+`parse.parse` reads JSON text into a `value.Value` tree, released with `value.dnit`. A tree is built with the `value.make_*` constructors, `value.array_init` and `value.object_init`, filled with `value.array_append`, `value.object_append` and `value.object_set`, and released the same way. `write.write_value` and the streaming functions such as `ndjson.object_begin` emit JSON through a `std.io.writer` Writer. The parse error is `json.error.JsonError`.
 
 
 ## Contributing

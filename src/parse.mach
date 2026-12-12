@@ -15,6 +15,7 @@ use json.value.Kind;
 use json.value.OBJECT;
 use json.value.Value;
 use json.value.dnit;
+use json.value.reserve;
 use std.allocator;
 use std.system.capability;
 use std.types.error.err;
@@ -122,26 +123,9 @@ fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
     val n: usize = p.top - base;
     var v: Value = Value{kind: kind};
     if (n > 0) {
-        val res_children: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, n);
-        if (sel res_children.err) { ret abandon(p, base, JsonError.alloc{res_children.err}); }
-        v.children = res_children.ok;
-        v.count    = n;
-        v.cap      = n;
-        if (kind == OBJECT) {
-            val res_keys: res[*str, allocator.Error] = allocator.allocate[str](p.alloc, n);
-            if (sel res_keys.err) {
-                allocator.deallocate[Value](p.alloc, v.children, n);
-                ret abandon(p, base, JsonError.alloc{res_keys.err});
-            }
-            val res_lens: res[*usize, allocator.Error] = allocator.allocate[usize](p.alloc, n);
-            if (sel res_lens.err) {
-                allocator.deallocate[str](p.alloc, res_keys.ok, n);
-                allocator.deallocate[Value](p.alloc, v.children, n);
-                ret abandon(p, base, JsonError.alloc{res_lens.err});
-            }
-            v.keys     = res_keys.ok;
-            v.keys_len = res_lens.ok;
-        }
+        val err_reserve: err[allocator.Error] = reserve(p.alloc, ?v, n);
+        if (sel err_reserve.err) { ret abandon(p, base, JsonError.alloc{err_reserve.err}); }
+        v.count = n;
         var i: usize = 0;
         for (i < n) {
             val e: *Entry = ?p.stack[base + i];
