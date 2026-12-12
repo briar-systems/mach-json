@@ -293,7 +293,11 @@ $if (capability.HOSTED) {
     #[testing]
     use json.value.Value;
     #[testing]
+    use json.value.array_append;
+    #[testing]
     use json.value.array_init;
+    #[testing]
+    use json.value.dnit;
     #[testing]
     use json.value.make_number;
     #[testing]
@@ -527,12 +531,14 @@ $if (capability.HOSTED) {
         # a tree emission through write_value reports the same way
         s.len = 0;
         s.cap = 3;
-        var arr:   Value = array_init();
-        var items: [2]Value;
-        items[0]     = make_number(12);
-        items[1]     = make_number(34);
-        arr.children = ?items[0];
-        arr.count    = 2;
+        var a: allocator.Allocator;
+        page.make(?a);
+        var arr: Value = array_init();
+        fin { dnit(?a, ?arr); }
+        val err_first_item: err[allocator.Error] = array_append(?a, ?arr, make_number(12));
+        if (sel err_first_item.err) { ret 11; }
+        val err_second_item: err[allocator.Error] = array_append(?a, ?arr, make_number(34));
+        if (sel err_second_item.err) { ret 12; }
         val err_tree: err[WriteError] = write_value(?w, ?arr);
         if (!sel err_tree.err)                               { ret 8; }
         if (writer.persisted(err_tree.err) != 3)             { ret 9; }

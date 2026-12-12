@@ -4,6 +4,7 @@ use json.buffer.BufWriter;
 use json.buffer.bufw_put;
 use json.error.JsonError;
 use json.value.Value;
+use json.value.value_string;
 use std.system.capability;
 use std.text.utf8;
 use std.types.error.err;
@@ -23,7 +24,7 @@ use std.types.size.usize;
 # returned, so a caller can size the buffer by passing len 0 (or a short buffer)
 # and calling again once `buf` is large enough (as with emit).
 # ---
-# v:   the value whose raw string bytes to decode (str_val/str_len)
+# v:   the value whose raw string bytes to decode (see value_string)
 # buf: destination buffer for the decoded bytes
 # len: capacity of buf in bytes
 # ret: the decoded byte length on success (may exceed len), or syntax at the
@@ -34,7 +35,9 @@ pub fun value_string_decode(v: *Value, buf: *u8, len: usize) res[usize, JsonErro
     b.data = buf;
     b.cap  = len;
     b.pos  = 0;
-    val err_decode_bytes: err[JsonError] = decode_bytes(?b, v.str_val::*u8, v.str_len);
+    var raw_len:          usize          = 0;
+    val raw:              *u8            = value_string(v, ?raw_len);
+    val err_decode_bytes: err[JsonError] = decode_bytes(?b, raw, raw_len);
     if (sel err_decode_bytes.err) { ret res[usize, JsonError].err{err_decode_bytes.err}; }
     ret res[usize, JsonError].ok{b.pos};
 }

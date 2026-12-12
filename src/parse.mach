@@ -1,7 +1,6 @@
 # recursive descent over a document into a value tree
 
 use json.error.JsonError;
-use json.scan.Entry;
 use json.scan.Parser;
 use json.scan.parse_bool;
 use json.scan.parse_null;
@@ -11,12 +10,15 @@ use json.scan.scan_string;
 use json.scan.skip_ws;
 use json.scan.syntax_at;
 use json.value.ARRAY;
+use json.value.Items;
 use json.value.Kind;
+use json.value.Member;
+use json.value.Members;
 use json.value.OBJECT;
 use json.value.Value;
 use json.value.dnit;
-use json.value.reserve;
 use std.allocator;
+use std.memory.raw_copy;
 use std.system.capability;
 use std.types.error.err;
 use std.types.result.res;
@@ -46,7 +48,7 @@ pub fun parse(src: *u8, src_len: usize, alloc: *allocator.Allocator) res[Value, 
     var p:         Parser         = Parser{src: src, len: src_len, alloc: alloc};
     var root:      Value;
     val err_parse: err[JsonError] = parse_document(?p, ?root);
-    if (p.cap > 0)         { allocator.deallocate[Entry](alloc, p.stack, p.cap); }
+    if (p.cap > 0)         { allocator.deallocate[Member](alloc, p.stack, p.cap); }
     if (sel err_parse.err) { ret res[Value, JsonError].err{err_parse.err}; }
     ret res[Value, JsonError].ok{root};
 }
@@ -89,14 +91,14 @@ fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
 # claim the next stack entry, doubling the stack when it is full
 fun push(p: *Parser) err[JsonError] {
     if (p.top == p.cap) {
-        var moved: res[*Entry, allocator.Error];
+        var moved: res[*Member, allocator.Error];
         var cap:   usize = p.cap * 2;
         if (p.cap == 0) {
             cap   = 16;
-            moved = allocator.allocate[Entry](p.alloc, cap);
+            moved = allocator.allocate[Member](p.alloc, cap);
         }
         or {
-            moved = allocator.reallocate[Entry](p.alloc, p.stack, p.cap, cap);
+            moved = allocator.reallocate[Member](p.alloc, p.stack, p.cap, cap);
         }
         if (sel moved.err) { ret err[JsonError].err{JsonError.alloc{moved.err}}; }
         p.stack = moved.ok;
@@ -119,23 +121,27 @@ fun abandon(p: *Parser, base: usize, e: JsonError) err[JsonError] {
 
 # move the members gathered above base into storage of their exact count, as
 # the container at stack entry at
+#
+# an object's members are laid out as the stack's, so they move in one copy.
 fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
     val n: usize = p.top - base;
     var v: Value = Value{kind: kind};
-    if (n > 0) {
-        val err_reserve: err[allocator.Error] = reserve(p.alloc, ?v, n);
-        if (sel err_reserve.err) { ret abandon(p, base, JsonError.alloc{err_reserve.err}); }
-        v.count = n;
-        var i: usize = 0;
+    if (n > 0 && kind == OBJECT) {
+        val res_members: res[*Member, allocator.Error] = allocator.allocate[Member](p.alloc, n);
+        if (sel res_members.err) { ret abandon(p, base, JsonError.alloc{res_members.err}); }
+        raw_copy(res_members.ok::ptr, (?p.stack[base])::ptr, n * $size_of(Member));
+        v.data.members = Members{at: res_members.ok, count: n, cap: n};
+    }
+    or (n > 0) {
+        val res_items: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, n);
+        if (sel res_items.err) { ret abandon(p, base, JsonError.alloc{res_items.err}); }
+        val items: *Value = res_items.ok;
+        var i:     usize  = 0;
         for (i < n) {
-            val e: *Entry = ?p.stack[base + i];
-            v.children[i] = e.v;
-            if (kind == OBJECT) {
-                v.keys[i]     = e.key;
-                v.keys_len[i] = e.key_len;
-            }
-            i = i + 1;
+            items[i] = p.stack[base + i].v;
+            i        = i + 1;
         }
+        v.data.items = Items{at: items, count: n, cap: n};
     }
     p.top         = base;
     p.stack[at].v = v;
@@ -206,7 +212,13 @@ $if (capability.HOSTED) {
     #[testing]
     use json.value.STRING;
     #[testing]
+    use json.value.make_float;
+    #[testing]
     use json.value.make_string;
+    #[testing]
+    use json.value.value_bool;
+    #[testing]
+    use json.value.value_count;
     #[testing]
     use json.value.value_find;
     #[testing]
@@ -221,6 +233,10 @@ $if (capability.HOSTED) {
     use json.value.value_key;
     #[testing]
     use json.value.value_key_len;
+    #[testing]
+    use json.value.value_number;
+    #[testing]
+    use json.value.value_string;
     use std.allocator.page;
     use std.allocator.testing;
     use std.types.bool.bool;
@@ -242,7 +258,7 @@ $if (capability.HOSTED) {
         val res_parse_text: res[Value, JsonError] = parse_text(src, a);
         if (sel res_parse_text.err) { ret false; }
         val v: Value = res_parse_text.ok;
-        ret v.kind == kind && v.count == count;
+        ret v.kind == kind && value_count(?v) == count;
     }
 
     # whether src parses to an integer number equal to want
@@ -251,7 +267,7 @@ $if (capability.HOSTED) {
         val res_parse_text: res[Value, JsonError] = parse_text(src, a);
         if (sel res_parse_text.err) { ret false; }
         val v: Value = res_parse_text.ok;
-        ret v.kind == NUMBER && !value_is_float(?v) && v.num_val == want;
+        ret v.kind == NUMBER && !value_is_float(?v) && value_number(?v) == want;
     }
 
     # whether src parses to a float number within 0.001 of want
@@ -277,27 +293,28 @@ $if (capability.HOSTED) {
         val res_parse_text: res[Value, JsonError] = parse_text("true", ?a);
         if (sel res_parse_text.err) { ret 5; }
         val tv: Value = res_parse_text.ok;
-        if (tv.kind != BOOL || tv.bool_val != 1) { ret 6; }
+        if (tv.kind != BOOL || !value_bool(?tv)) { ret 6; }
         val res_parse_text_false: res[Value, JsonError] = parse_text("false", ?a);
         if (sel res_parse_text_false.err) { ret 7; }
         val fv: Value = res_parse_text_false.ok;
-        if (fv.kind != BOOL || fv.bool_val != 0) { ret 8; }
+        if (fv.kind != BOOL || value_bool(?fv)) { ret 8; }
 
         val res_value: res[Value, JsonError] = parse_text("\"hello\"", ?a);
         if (sel res_value.err) { ret 9; }
         val sv: Value = res_value.ok;
-        if (sv.kind != STRING || sv.str_len != 5) { ret 10; }
-        val sp: *u8 = sv.str_val::*u8;
+        var sn: usize = 0;
+        val sp: *u8   = value_string(?sv, ?sn);
+        if (sv.kind != STRING || sn != 5) { ret 10; }
         if (sp[0] != 'h' || sp[4] != 'o') { ret 11; }
 
         val res_parse_text_value: res[Value, JsonError] = parse_text("{\"x\":[1,2],\"y\":3}", ?a);
         if (sel res_parse_text_value.err) { ret 12; }
         val ov: Value = res_parse_text_value.ok;
-        if (ov.kind != OBJECT || ov.count != 2) { ret 13; }
-        val arr: *Value = ?ov.children[0];
-        if (arr.kind != ARRAY || arr.count != 2)                          { ret 14; }
-        if (arr.children[0].num_val != 1 || arr.children[1].num_val != 2) { ret 15; }
-        if (ov.children[1].num_val != 3)                                  { ret 16; }
+        if (ov.kind != OBJECT || value_count(?ov) != 2) { ret 13; }
+        val arr: *Value = ?ov.data.members.at[0].v;
+        if (arr.kind != ARRAY || value_count(arr) != 2)                                           { ret 14; }
+        if (value_number(?arr.data.items.at[0]) != 1 || value_number(?arr.data.items.at[1]) != 2) { ret 15; }
+        if (value_number(?ov.data.members.at[1].v) != 3)                                          { ret 16; }
         ret 0;
     }
 
@@ -317,9 +334,9 @@ $if (capability.HOSTED) {
         val res_parse_text: res[Value, JsonError] = parse_text("[1,2.5,3]", ?a);
         if (sel res_parse_text.err) { ret 8; }
         val mv: Value = res_parse_text.ok;
-        if (value_is_float(?mv.children[0]) || !value_is_float(?mv.children[1])) { ret 9; }
-        if (value_is_float(?mv.children[2]))                                     { ret 10; }
-        if (value_float(?mv.children[2]) != 3.0)                                 { ret 11; }
+        if (value_is_float(?mv.data.items.at[0]) || !value_is_float(?mv.data.items.at[1])) { ret 9; }
+        if (value_is_float(?mv.data.items.at[2]))                                          { ret 10; }
+        if (value_float(?mv.data.items.at[2]) != 3.0)                                      { ret 11; }
 
         val res_empty_frac: res[Value, JsonError] = parse_text("1.", ?a);
         if (!sel res_empty_frac.err) { ret 12; }
@@ -342,11 +359,11 @@ $if (capability.HOSTED) {
         fin { dnit(?a, ?v); }
 
         val opt_short: opt[*Value] = value_find(?v, "b", 1);
-        if (sel opt_short.none)          { ret 2; }
-        if (opt_short.some.num_val != 2) { ret 3; }
+        if (sel opt_short.none)                { ret 2; }
+        if (value_number(opt_short.some) != 2) { ret 3; }
         val opt_long: opt[*Value] = value_find(?v, "bbb", 3);
-        if (sel opt_long.none)          { ret 4; }
-        if (opt_long.some.num_val != 3) { ret 5; }
+        if (sel opt_long.none)                { ret 4; }
+        if (value_number(opt_long.some) != 3) { ret 5; }
         val opt_missing: opt[*Value] = value_find(?v, "z", 1);
         if (sel opt_missing.some) { ret 6; }
 
@@ -365,6 +382,17 @@ $if (capability.HOSTED) {
         if (sel opt_array_key.some) { ret 13; }
         val opt_array_find: opt[*Value] = value_find(opt_arr.some, "a", 1);
         if (sel opt_array_find.some) { ret 14; }
+
+        # a scalar reads as empty through the container and other scalar
+        # accessors, whatever its payload holds
+        val text:  Value       = make_string("abcdef", 6);
+        val float: Value       = make_float(2.5);
+        var tn:    usize       = 9;
+        val got:   opt[*Value] = value_get(?text, 0);
+        if (value_count(?text) != 0 || sel got.some)               { ret 15; }
+        if (value_number(?text) != 0 || value_float(?text) != 0.0) { ret 16; }
+        if (value_bool(?float) || value_number(?float) != 0)       { ret 17; }
+        if (value_string(?float, ?tn) != nil || tn != 0)           { ret 18; }
         ret 0;
     }
 
@@ -390,13 +418,13 @@ $if (capability.HOSTED) {
         val res_parse: res[Value, JsonError] = parse(src::*u8, n, a);
         if (sel res_parse.err) { ret 2; }
         var v: Value = res_parse.ok;
-        if (v.count != 5)                      { ret 3; }
+        if (value_count(?v) != 5)              { ret 3; }
         if (testing.live_count(?tracker) == 0) { ret 4; }
 
         val err_released: err[allocator.Error] = dnit(a, ?v);
-        if (sel err_released.err)                            { ret 5; }
-        if (testing.live_count(?tracker) != 0)               { ret 6; }
-        if (v.count != 0 || v.cap != 0 || v.children != nil) { ret 7; }
+        if (sel err_released.err)                                                             { ret 5; }
+        if (testing.live_count(?tracker) != 0)                                                { ret 6; }
+        if (v.data.members.count != 0 || v.data.members.cap != 0 || v.data.members.at != nil) { ret 7; }
         val err_again: err[allocator.Error] = dnit(a, ?v);
         if (sel err_again.err)                 { ret 8; }
         if (testing.live_count(?tracker) != 0) { ret 9; }
