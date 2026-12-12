@@ -17,6 +17,17 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 
+# a member the parser has read and not yet placed in its container
+# ---
+# v:       the member
+# key:     its key when the container is an object, raw bytes in the input
+# key_len: the key's byte length
+pub rec Entry {
+    v:       Value;
+    key:     str;
+    key_len: usize;
+}
+
 # the parser's cursor, and the stack every open container gathers its members on
 # until it closes and can allocate exactly
 # ---
@@ -24,9 +35,7 @@ use std.types.string.str;
 # len:   the input's byte length
 # pos:   the next byte to read
 # alloc: the allocator the tree and the stack come from
-# vals:  the gathered members, nil until the first one
-# keys:  each member's key when its container is an object, parallel with vals
-# lens:  each key's byte length, parallel with vals
+# stack: the gathered members, nil until the first one
 # top:   the members in use
 # cap:   the stack's capacity in members
 pub rec Parser {
@@ -34,9 +43,7 @@ pub rec Parser {
     len:   usize;
     pos:   usize;
     alloc: *allocator.Allocator;
-    vals:  *Value;
-    keys:  *str;
-    lens:  *usize;
+    stack: *Entry;
     top:   usize;
     cap:   usize;
 }

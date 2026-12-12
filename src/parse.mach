@@ -1,6 +1,7 @@
 # recursive descent over a document into a value tree
 
 use json.error.JsonError;
+use json.scan.Entry;
 use json.scan.Parser;
 use json.scan.parse_bool;
 use json.scan.parse_null;
@@ -15,7 +16,6 @@ use json.value.OBJECT;
 use json.value.Value;
 use json.value.dnit;
 use std.allocator;
-use std.memory.raw_copy;
 use std.system.capability;
 use std.types.error.err;
 use std.types.result.res;
@@ -45,7 +45,7 @@ pub fun parse(src: *u8, src_len: usize, alloc: *allocator.Allocator) res[Value, 
     var p:         Parser         = Parser{src: src, len: src_len, alloc: alloc};
     var root:      Value;
     val err_parse: err[JsonError] = parse_document(?p, ?root);
-    release_stack(?p);
+    if (p.cap > 0)         { allocator.deallocate[Entry](alloc, p.stack, p.cap); }
     if (sel err_parse.err) { ret res[Value, JsonError].err{err_parse.err}; }
     ret res[Value, JsonError].ok{root};
 }
@@ -56,7 +56,7 @@ fun parse_document(p: *Parser, root: *Value) err[JsonError] {
     skip_ws(p);
     val err_value: err[JsonError] = parse_value(p, 0, 0);
     if (sel err_value.err) { ret err_value; }
-    @root = p.vals[0];
+    @root = p.stack[0].v;
 
     skip_ws(p);
     if (p.pos < p.len) {
@@ -75,12 +75,12 @@ fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
 
     val c: u8 = p.src[p.pos];
 
-    if (c == 'n')                           { ret parse_null(p, ?p.vals[at]); }
-    if (c == 't' || c == 'f')               { ret parse_bool(p, ?p.vals[at]); }
-    if (c == '"')                           { ret parse_string(p, ?p.vals[at]); }
+    if (c == 'n')                           { ret parse_null(p, ?p.stack[at].v); }
+    if (c == 't' || c == 'f')               { ret parse_bool(p, ?p.stack[at].v); }
+    if (c == '"')                           { ret parse_string(p, ?p.stack[at].v); }
     if (c == '[')                           { ret parse_container(p, depth + 1, at, ARRAY); }
     if (c == '{')                           { ret parse_container(p, depth + 1, at, OBJECT); }
-    if (c == '-' || (c >= '0' && c <= '9')) { ret parse_number(p, ?p.vals[at]); }
+    if (c == '-' || (c >= '0' && c <= '9')) { ret parse_number(p, ?p.stack[at].v); }
 
     ret syntax_at(p.pos);
 }
@@ -88,49 +88,28 @@ fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
 # claim the next stack entry, doubling the stack when it is full
 fun push(p: *Parser) err[JsonError] {
     if (p.top == p.cap) {
-        var cap: usize = p.cap * 2;
-        if (p.cap == 0)  { cap = 16; }
-        or (cap < p.cap) { ret err[JsonError].err{JsonError.alloc{allocator.Error.overflow{}}}; }
-        val res_vals: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, cap);
-        if (sel res_vals.err) { ret err[JsonError].err{JsonError.alloc{res_vals.err}}; }
-        val res_keys: res[*str, allocator.Error] = allocator.allocate[str](p.alloc, cap);
-        if (sel res_keys.err) {
-            allocator.deallocate[Value](p.alloc, res_vals.ok, cap);
-            ret err[JsonError].err{JsonError.alloc{res_keys.err}};
+        var moved: res[*Entry, allocator.Error];
+        var cap:   usize = p.cap * 2;
+        if (p.cap == 0) {
+            cap   = 16;
+            moved = allocator.allocate[Entry](p.alloc, cap);
         }
-        val res_lens: res[*usize, allocator.Error] = allocator.allocate[usize](p.alloc, cap);
-        if (sel res_lens.err) {
-            allocator.deallocate[str](p.alloc, res_keys.ok, cap);
-            allocator.deallocate[Value](p.alloc, res_vals.ok, cap);
-            ret err[JsonError].err{JsonError.alloc{res_lens.err}};
+        or {
+            moved = allocator.reallocate[Entry](p.alloc, p.stack, p.cap, cap);
         }
-        if (p.top > 0) {
-            raw_copy(res_vals.ok::ptr, p.vals::ptr, p.top * $size_of(Value));
-            raw_copy(res_keys.ok::ptr, p.keys::ptr, p.top * $size_of(str));
-            raw_copy(res_lens.ok::ptr, p.lens::ptr, p.top * $size_of(usize));
-        }
-        release_stack(p);
-        p.vals = res_vals.ok;
-        p.keys = res_keys.ok;
-        p.lens = res_lens.ok;
-        p.cap  = cap;
+        if (sel moved.err) { ret err[JsonError].err{JsonError.alloc{moved.err}}; }
+        p.stack = moved.ok;
+        p.cap   = cap;
     }
     p.top = p.top + 1;
     ret err[JsonError].ok{};
-}
-
-fun release_stack(p: *Parser) {
-    if (p.cap == 0) { ret; }
-    allocator.deallocate[Value](p.alloc, p.vals, p.cap);
-    allocator.deallocate[str](p.alloc, p.keys, p.cap);
-    allocator.deallocate[usize](p.alloc, p.lens, p.cap);
 }
 
 # release the members gathered above base and report the failure
 fun abandon(p: *Parser, base: usize, e: JsonError) err[JsonError] {
     var i: usize = base;
     for (i < p.top) {
-        dnit(p.alloc, ?p.vals[i]);
+        dnit(p.alloc, ?p.stack[i].v);
         i = i + 1;
     }
     p.top = base;
@@ -163,14 +142,19 @@ fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
             v.keys     = res_keys.ok;
             v.keys_len = res_lens.ok;
         }
-        raw_copy(v.children::ptr, (?p.vals[base])::ptr, n * $size_of(Value));
-        if (kind == OBJECT) {
-            raw_copy(v.keys::ptr, (?p.keys[base])::ptr, n * $size_of(str));
-            raw_copy(v.keys_len::ptr, (?p.lens[base])::ptr, n * $size_of(usize));
+        var i: usize = 0;
+        for (i < n) {
+            val e: *Entry = ?p.stack[base + i];
+            v.children[i] = e.v;
+            if (kind == OBJECT) {
+                v.keys[i]     = e.key;
+                v.keys_len[i] = e.key_len;
+            }
+            i = i + 1;
         }
     }
-    p.top      = base;
-    p.vals[at] = v;
+    p.top         = base;
+    p.stack[at].v = v;
     ret err[JsonError].ok{};
 }
 
@@ -210,8 +194,8 @@ fun parse_container(p: *Parser, depth: usize, at: usize, kind: Kind) err[JsonErr
             p.top = slot;
             ret abandon(p, base, err_member.err);
         }
-        p.keys[slot] = key;
-        p.lens[slot] = key_len;
+        p.stack[slot].key     = key;
+        p.stack[slot].key_len = key_len;
 
         skip_ws(p);
         if (p.pos >= p.len) { ret abandon(p, base, JsonError.syntax{p.pos}); }
