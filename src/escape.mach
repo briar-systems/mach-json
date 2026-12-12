@@ -5,6 +5,8 @@ use json.stream.put;
 use json.stream.put_byte;
 use json.stream.put_str;
 use std.io.writer.WriteError;
+use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
@@ -55,10 +57,23 @@ pub fun escape_unit(e: *Emit, policy: EscapePolicy, s: *u8, i: usize) res[usize,
     ret res[usize, WriteError].ok{next};
 }
 
+# whether escape_unit would write c as itself under policy
+fun verbatim(policy: EscapePolicy, c: u8) bool {
+    if (c < 0x20 || c == '"' || c == '\\') { ret false; }
+    ret c < 0x80 || policy == ESCAPE_VERBATIM;
+}
+
 # escape s[0..slen) as a JSON string body (no surrounding quotes) under policy
 pub fun escape_bytes(e: *Emit, policy: EscapePolicy, s: *u8, slen: usize) err[WriteError] {
     var i: usize = 0;
     for (i < slen) {
+        val run: usize = i;
+        for (i < slen && verbatim(policy, s[i])) { i = i + 1; }
+        if (i > run) {
+            val err_run: err[WriteError] = put(e, ?s[run], i - run);
+            if (sel err_run.err) { ret err_run; }
+            if (i == slen)       { brk; }
+        }
         val res_escape_unit: res[usize, WriteError] = escape_unit(e, policy, s, i);
         if (sel res_escape_unit.err) { ret err[WriteError].err{res_escape_unit.err}; }
         i = res_escape_unit.ok;

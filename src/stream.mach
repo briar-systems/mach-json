@@ -3,51 +3,101 @@
 use std.format;
 use std.io.writer;
 use std.io.writer.WriteError;
+use std.memory.raw_copy;
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_len;
+
+# room a staged number needs, past the longest float std writes
+val NUMBER_ROOM: usize = 128;
 
 # a writer and the bytes this emission has persisted through it so far
 #
 # every emitting function writes through one of these, so a failure anywhere
 # in a call reports the whole prefix that call persisted, however deep the
-# write that failed.
+# write that failed. an emission with a stage gathers its bytes there and hands
+# them to the writer in large writes, and must end with flush; total counts
+# only the bytes the writer took.
+# ---
+# w:     the writer to emit through
+# total: bytes the writer has persisted for this emission
+# stage: storage gathering bytes for the writer, or nil to write through
+# cap:   the stage's capacity in bytes
+# len:   bytes staged and not yet written
 pub rec Emit {
     w:     *writer.Writer;
     total: usize;
+    stage: *u8;
+    cap:   usize;
+    len:   usize;
 }
 
-# write bytes, adding to the running total or rebasing the failure onto it
-pub fun put(e: *Emit, buf: *u8, len: usize) err[WriteError] {
+# hand the staged bytes to the writer
+pub fun flush(e: *Emit) err[WriteError] {
+    if (e.len == 0) { ret err[WriteError].ok{}; }
+    val n: usize = e.len;
+    e.len = 0;
+    ret write(e, e.stage, n);
+}
+
+fun write(e: *Emit, buf: *u8, len: usize) err[WriteError] {
     val res_write_bytes: res[usize, WriteError] = format.write_bytes(e.w, buf, len);
     if (sel res_write_bytes.err) { ret err[WriteError].err{writer.advance(res_write_bytes.err, e.total)}; }
     e.total = e.total + res_write_bytes.ok;
     ret err[WriteError].ok{};
 }
 
-pub fun put_str(e: *Emit, s: str) err[WriteError] {
-    val res_write_str: res[usize, WriteError] = format.write_str(e.w, s);
-    if (sel res_write_str.err) { ret err[WriteError].err{writer.advance(res_write_str.err, e.total)}; }
-    e.total = e.total + res_write_str.ok;
+# write bytes, adding to the running total or rebasing the failure onto it
+pub fun put(e: *Emit, buf: *u8, len: usize) err[WriteError] {
+    if (e.stage == nil) { ret write(e, buf, len); }
+    if (len > e.cap - e.len) {
+        val err_flush: err[WriteError] = flush(e);
+        if (sel err_flush.err) { ret err_flush; }
+        if (len >= e.cap)      { ret write(e, buf, len); }
+    }
+    raw_copy(?e.stage[e.len], buf, len);
+    e.len = e.len + len;
     ret err[WriteError].ok{};
 }
 
+pub fun put_str(e: *Emit, s: str) err[WriteError] {
+    if (s == nil) { ret err[WriteError].ok{}; }
+    ret put(e, s, str_len(s));
+}
+
 pub fun put_byte(e: *Emit, c: u8) err[WriteError] {
+    if (e.stage != nil && e.len < e.cap) {
+        e.stage[e.len] = c;
+        e.len          = e.len + 1;
+        ret err[WriteError].ok{};
+    }
     val x: u8 = c;
     ret put(e, ?x, 1);
 }
 
 pub fun put_i64(e: *Emit, v: i64) err[WriteError] {
-    val res_write_i64: res[usize, WriteError] = format.write_i64(e.w, v);
-    if (sel res_write_i64.err) { ret err[WriteError].err{writer.advance(res_write_i64.err, e.total)}; }
-    e.total = e.total + res_write_i64.ok;
-    ret err[WriteError].ok{};
+    var buf: [format.DECIMAL_MAX]u8;
+    ret put(e, ?buf[0], format.put_i64(?buf[0], v));
 }
 
 pub fun put_f64(e: *Emit, v: f64) err[WriteError] {
-    val res_write_f64: res[usize, WriteError] = format.write_f64(e.w, v);
+    if (e.stage == nil) {
+        val res_write_f64: res[usize, WriteError] = format.write_f64(e.w, v);
+        if (sel res_write_f64.err) { ret err[WriteError].err{writer.advance(res_write_f64.err, e.total)}; }
+        e.total = e.total + res_write_f64.ok;
+        ret err[WriteError].ok{};
+    }
+    if (e.cap - e.len < NUMBER_ROOM) {
+        val err_flush: err[WriteError] = flush(e);
+        if (sel err_flush.err) { ret err_flush; }
+    }
+    # a fixed memory over the stage's free room, which holds any float
+    var room:          writer.Memory;
+    var w:             writer.Writer          = writer.memory(?room, ?e.stage[e.len], e.cap - e.len);
+    val res_write_f64: res[usize, WriteError] = format.write_f64(?w, v);
     if (sel res_write_f64.err) { ret err[WriteError].err{writer.advance(res_write_f64.err, e.total)}; }
-    e.total = e.total + res_write_f64.ok;
+    e.len = e.len + res_write_f64.ok;
     ret err[WriteError].ok{};
 }
