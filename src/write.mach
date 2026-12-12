@@ -178,11 +178,17 @@ $if (capability.HOSTED) {
     use json.value.object_set;
     #[testing]
     use json.value.reserve;
+    #[testing]
+    use json.value.value_find;
+    #[testing]
+    use json.value.value_number;
     use std.allocator;
     use std.allocator.page;
     use std.allocator.testing;
     use std.types.bool.bool;
     use std.types.bool.false;
+    use std.types.bool.true;
+    use std.types.option.opt;
     use std.types.string.str;
 
     # whether src parses and emits back to exactly src
@@ -316,7 +322,7 @@ $if (capability.HOSTED) {
         var arr:     Value                = array_init();
         val err_one: err[allocator.Error] = array_append(a, ?arr, make_number(1));
         if (sel err_one.err) { ret err_one; }
-        val err_two: err[allocator.Error] = array_append(a, ?arr, make_bool(1));
+        val err_two: err[allocator.Error] = array_append(a, ?arr, make_bool(true));
         if (sel err_two.err) {
             dnit(a, ?arr);
             ret err_two;
@@ -365,6 +371,17 @@ $if (capability.HOSTED) {
         if (o.cap != 32 || o.count != 4) { ret 8; }
         val k: usize = emit(?o, ?buf[0], 64);
         if (k != m || !bytes_are(?buf[0], k, "{\"a\":1.5,\"b\":null,\"a\":0,\"c\":null}")) { ret 9; }
+
+        # a key holding NUL is a key like any other
+        var nul_key: [3]u8                = [3]u8{'a', 0, 'b'};
+        val nk:      str                  = ((?nul_key[0])::usize)::str;
+        val err_nul: err[allocator.Error] = object_set(a, ?o, nk, 3, make_number(7));
+        if (sel err_nul.err) { ret 11; }
+        val found: opt[*Value] = value_find(?o, nk, 3);
+        if (sel found.none)                { ret 12; }
+        if (value_number(found.some) != 7) { ret 13; }
+        val prefix: opt[*Value] = value_find(?o, nk, 2);
+        if (sel prefix.some) { ret 14; }
 
         dnit(a, ?o);
         if (testing.live_count(?tracker) != 0) { ret 10; }

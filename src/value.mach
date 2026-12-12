@@ -19,7 +19,12 @@ pub val STRING: Kind = 3;
 pub val ARRAY:  Kind = 4;
 pub val OBJECT: Kind = 5;
 
-# a parsed JSON value
+# a JSON value, parsed or built
+#
+# the fields are the library's layout, not its interface, and may change in
+# any release: read a value through the value_* accessors, build one with the
+# make_* constructors and the append and set functions, and release it with
+# dnit.
 # ---
 # kind:      type discriminator (NULL, BOOL, NUMBER, STRING, ARRAY, OBJECT)
 # bool_val:  boolean value (1 = true, 0 = false) when kind == BOOL
@@ -231,16 +236,11 @@ pub fun object_append(alloc: *allocator.Allocator, v: *Value, key: str, key_len:
 # ret:     ok, or the allocator's refusal, from releasing the replaced value or
 #          from growing; child is the object's once a replacement is reached
 pub fun object_set(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
-    var i: usize = 0;
-    for (i < v.count) {
-        if (span_equals(v.keys[i], v.keys_len[i], key, key_len)) {
-            val err_old: err[allocator.Error] = dnit(alloc, ?v.children[i]);
-            v.children[i] = child;
-            ret err_old;
-        }
-        i = i + 1;
-    }
-    ret object_append(alloc, v, key, key_len, child);
+    val index: opt[usize] = find_index(v, key, key_len);
+    if (sel index.none) { ret object_append(alloc, v, key, key_len, child); }
+    val err_old: err[allocator.Error] = dnit(alloc, ?v.children[index.some]);
+    v.children[index.some] = child;
+    ret err_old;
 }
 
 fun span_equals(a: str, alen: usize, b: str, blen: usize) bool {
@@ -365,33 +365,30 @@ pub fun value_key_len(v: *Value, index: usize) usize {
     ret v.keys_len[index];
 }
 
-# length-bounded comparison of a stored key slice against a
-# null-terminated needle.
-fun key_equals(k: str, klen: usize, key: str) bool {
-    var i: usize = 0;
-    for (i < klen) {
-        if (key[i] == 0 || k[i] != key[i]) { ret false; }
-        i = i + 1;
-    }
-    ret key[klen] == 0;
-}
-
-# find an object value by key name (linear search)
+# find the first object member under a key (linear search)
 #
+# keys are compared as bytes, so a key holding NUL is found like any other.
 # the pointer borrows the tree and expires with dnit.
 # ---
-# key: null-terminated key to search for
-# ret: the Value, or none when no entry has that key or v is not an object
-pub fun value_find(v: *Value, key: str) opt[*Value] {
-    if (v.kind != OBJECT || key == nil) { ret opt[*Value].none{}; }
+# key:     the key bytes, not null-terminated
+# key_len: the key's byte length
+# ret:     the member's value, or none when no member has that key or v is not
+#          an object
+pub fun value_find(v: *Value, key: str, key_len: usize) opt[*Value] {
+    if (v.kind != OBJECT) { ret opt[*Value].none{}; }
+    val index: opt[usize] = find_index(v, key, key_len);
+    if (sel index.none) { ret opt[*Value].none{}; }
+    ret opt[*Value].some{?v.children[index.some]};
+}
+
+# the index of the first member under key
+fun find_index(v: *Value, key: str, key_len: usize) opt[usize] {
     var i: usize = 0;
     for (i < v.count) {
-        if (key_equals(v.keys[i], v.keys_len[i], key)) {
-            ret opt[*Value].some{?v.children[i]};
-        }
+        if (span_equals(v.keys[i], v.keys_len[i], key, key_len)) { ret opt[usize].some{i}; }
         i = i + 1;
     }
-    ret opt[*Value].none{};
+    ret opt[usize].none{};
 }
 
 # a null value
@@ -402,8 +399,8 @@ pub fun make_null() Value {
 # a boolean value
 # ---
 # b: 1 for true, 0 for false
-pub fun make_bool(b: u8) Value {
-    ret Value{kind: BOOL, bool_val: b};
+pub fun make_bool(b: bool) Value {
+    ret Value{kind: BOOL, bool_val: b::u8};
 }
 
 # an integer number value

@@ -341,13 +341,13 @@ $if (capability.HOSTED) {
         var v: Value = res_parse.ok;
         fin { dnit(?a, ?v); }
 
-        val opt_short: opt[*Value] = value_find(?v, "b");
+        val opt_short: opt[*Value] = value_find(?v, "b", 1);
         if (sel opt_short.none)          { ret 2; }
         if (opt_short.some.num_val != 2) { ret 3; }
-        val opt_long: opt[*Value] = value_find(?v, "bbb");
+        val opt_long: opt[*Value] = value_find(?v, "bbb", 3);
         if (sel opt_long.none)          { ret 4; }
         if (opt_long.some.num_val != 3) { ret 5; }
-        val opt_missing: opt[*Value] = value_find(?v, "z");
+        val opt_missing: opt[*Value] = value_find(?v, "z", 1);
         if (sel opt_missing.some) { ret 6; }
 
         val opt_arr: opt[*Value] = value_get(?v, 3);
@@ -363,7 +363,7 @@ $if (capability.HOSTED) {
         if (sel opt_no_key.some || value_key_len(?v, 4) != 0) { ret 12; }
         val opt_array_key: opt[str] = value_key(opt_arr.some, 0);
         if (sel opt_array_key.some) { ret 13; }
-        val opt_array_find: opt[*Value] = value_find(opt_arr.some, "a");
+        val opt_array_find: opt[*Value] = value_find(opt_arr.some, "a", 1);
         if (sel opt_array_find.some) { ret 14; }
         ret 0;
     }
