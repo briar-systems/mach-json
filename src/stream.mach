@@ -50,13 +50,36 @@ fun write(e: *Emit, buf: *u8, len: usize) err[WriteError] {
 }
 
 # write bytes, adding to the running total or rebasing the failure onto it
+#
+# bytes that fit the stage's free room are copied there at once. a stageless
+# emission has no room, so its bytes always take the writer's path.
+#[inline("always")]
 pub fun put(e: *Emit, buf: *u8, len: usize) err[WriteError] {
-    if (e.stage == nil) { ret write(e, buf, len); }
-    if (len > e.cap - e.len) {
-        val err_flush: err[WriteError] = flush(e);
-        if (sel err_flush.err) { ret err_flush; }
-        if (len >= e.cap)      { ret write(e, buf, len); }
+    if (len <= e.cap - e.len) {
+        val dst: *u8 = ?e.stage[e.len];
+        if (len <= 16) {
+            # a short run copies faster by bytes than through a call
+            var k: usize = 0;
+            for (k < len) {
+                dst[k] = buf[k];
+                k      = k + 1;
+            }
+        }
+        or {
+            raw_copy(dst, buf, len);
+        }
+        e.len = e.len + len;
+        ret err[WriteError].ok{};
     }
+    ret put_past(e, buf, len);
+}
+
+# write bytes the stage's free room cannot take
+fun put_past(e: *Emit, buf: *u8, len: usize) err[WriteError] {
+    if (e.stage == nil) { ret write(e, buf, len); }
+    val err_flush: err[WriteError] = flush(e);
+    if (sel err_flush.err) { ret err_flush; }
+    if (len >= e.cap)      { ret write(e, buf, len); }
     raw_copy(?e.stage[e.len], buf, len);
     e.len = e.len + len;
     ret err[WriteError].ok{};
@@ -67,17 +90,26 @@ pub fun put_str(e: *Emit, s: str) err[WriteError] {
     ret put(e, s, str_len(s));
 }
 
+#[inline("always")]
 pub fun put_byte(e: *Emit, c: u8) err[WriteError] {
-    if (e.stage != nil && e.len < e.cap) {
+    if (e.len < e.cap) {
         e.stage[e.len] = c;
         e.len          = e.len + 1;
         ret err[WriteError].ok{};
     }
+    ret put_byte_past(e, c);
+}
+
+fun put_byte_past(e: *Emit, c: u8) err[WriteError] {
     val x: u8 = c;
-    ret put(e, ?x, 1);
+    ret put_past(e, ?x, 1);
 }
 
 pub fun put_i64(e: *Emit, v: i64) err[WriteError] {
+    if (e.cap - e.len >= format.DECIMAL_MAX) {
+        e.len = e.len + format.put_i64(?e.stage[e.len], v);
+        ret err[WriteError].ok{};
+    }
     var buf: [format.DECIMAL_MAX]u8;
     ret put(e, ?buf[0], format.put_i64(?buf[0], v));
 }

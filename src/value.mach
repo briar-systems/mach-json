@@ -190,6 +190,7 @@ pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocato
 }
 
 # room for one more member, doubling the storage when it is full
+#[inline("always")]
 fun reserve_one(alloc: *allocator.Allocator, v: *Value, count: usize, cap: usize) err[allocator.Error] {
     if (count < cap) { ret err[allocator.Error].ok{}; }
     var grown: usize = cap * 2;
