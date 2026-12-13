@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+### Changed
+
+- std 10.13 or newer is required. The number parser gathers the digits and their power of ten in its one pass over the number and hands them to std's `scale.parse`. Only numbers longer than nineteen digits are read a second time. Parsed floats are checked bit for bit against `parse_f64_len`.
+- The parser and writer inline their common paths: whitespace skipping, the member stack, punctuation and keys. Keys and strings are copied straight into the output buffer and checked against a per-byte escape table. LangArena's Json::ParseDom runs 40% faster (0.634 s to 0.381 s), ParseMapping 41% (1.582 s to 0.941 s), and Generate 14% (1.712 s to 1.480 s), before std 10.14.2's float speedups (#45, in part).
+
 ## [0.2.1] - 2026-12-12
 
 ### Changed
