@@ -89,22 +89,29 @@ fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
 }
 
 # claim the next stack entry, doubling the stack when it is full
+#[inline("always")]
 fun push(p: *Parser) err[JsonError] {
-    if (p.top == p.cap) {
-        var moved: res[*Member, allocator.Error];
-        var cap:   usize = p.cap * 2;
-        if (p.cap == 0) {
-            cap   = 16;
-            moved = allocator.allocate[Member](p.alloc, cap);
-        }
-        or {
-            moved = allocator.reallocate[Member](p.alloc, p.stack, p.cap, cap);
-        }
-        if (sel moved.err) { ret err[JsonError].err{JsonError.alloc{moved.err}}; }
-        p.stack = moved.ok;
-        p.cap   = cap;
+    if (p.top < p.cap) {
+        p.top = p.top + 1;
+        ret err[JsonError].ok{};
     }
-    p.top = p.top + 1;
+    ret grow(p);
+}
+
+fun grow(p: *Parser) err[JsonError] {
+    var moved: res[*Member, allocator.Error];
+    var cap:   usize = p.cap * 2;
+    if (p.cap == 0) {
+        cap   = 16;
+        moved = allocator.allocate[Member](p.alloc, cap);
+    }
+    or {
+        moved = allocator.reallocate[Member](p.alloc, p.stack, p.cap, cap);
+    }
+    if (sel moved.err) { ret err[JsonError].err{JsonError.alloc{moved.err}}; }
+    p.stack = moved.ok;
+    p.cap   = cap;
+    p.top   = p.top + 1;
     ret err[JsonError].ok{};
 }
 
@@ -239,6 +246,8 @@ $if (capability.HOSTED) {
     use json.value.value_string;
     use std.allocator.page;
     use std.allocator.testing;
+    use std.text.parse.ParseError;
+    use std.text.parse.parse_f64_len;
     use std.types.bool.bool;
     use std.types.bool.false;
     use std.types.bool.true;
@@ -579,6 +588,40 @@ $if (capability.HOSTED) {
         if (!sel res_esc.err)        { ret 5; }
         if (!sel res_esc.err.syntax) { ret 5; }
         if (res_esc.err.syntax != 3) { ret 5; }
+        ret 0;
+    }
+
+    # floats the one-pass scan must round exactly as parse_f64_len does: more
+    # than nineteen digits, ties, subnormals, the range edges and both zeros
+    #[testing]
+    val FLOATS: [24]str = [24]str{
+        "0.1", "-0.0", "0.0e5", "-0.5", "0.12345678", "1e23", "8.98846567431158e307", "1.7976931348623157e308",
+        "1.7976931348623159e308", "1e400", "-1e400", "4.9406564584124654e-324", "2.4703282292062327e-324",
+        "2.4703282292062328e-324", "2.2250738585072011e-308", "2.2250738585072014e-308", "1e-400",
+        "9007199254740993.0", "9007199254740993.00000000000000000001",
+        "1.00000000000000011102230246251565404236316680908203125",
+        "1.00000000000000011102230246251565404236316680908203124",
+        "123456789012345678901234567890.5", "0.000000000000000000000000000001234567890123456789012e10",
+        "100000000000000000000000000000000000000000000000000000000000e-60"
+    };
+
+    test json__floats_round_as_std {
+        var a: allocator.Allocator;
+        page.make(?a);
+        var k: usize = 0;
+        for (k < 24) {
+            val src: str   = FLOATS[k];
+            var n:   usize = 0;
+            for (src[n] != 0) { n = n + 1; }
+            val want: res[f64, ParseError]  = parse_f64_len(src, n);
+            val got:  res[Value, JsonError] = parse(src::*u8, n, ?a);
+            if (sel want.err) { ret 1; }
+            if (sel got.err)  { ret 2; }
+            val v: Value = got.ok;
+            if (!value_is_float(?v))                  { ret 3; }
+            if (value_float(?v):~u64 != want.ok:~u64) { ret (10 + k)::i32; }
+            k = k + 1;
+        }
         ret 0;
     }
 }

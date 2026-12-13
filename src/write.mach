@@ -4,6 +4,7 @@ use json.buffer.BufWriter;
 use json.buffer.bufw_put;
 use json.escape.ESCAPE_VERBATIM;
 use json.escape.escape_bytes;
+use json.escape.stage_verbatim;
 use json.stream.Emit;
 use json.stream.flush;
 use json.stream.put;
@@ -84,6 +85,14 @@ fun bufw_write(ctx: ptr, buf: *u8, len: usize) res[usize, WriteError] {
     ret res[usize, WriteError].ok{len};
 }
 
+# a string body under ESCAPE_VERBATIM, staged directly up to its first byte that needs escaping
+#[inline("always")]
+fun put_body(e: *Emit, s: *u8, slen: usize) err[WriteError] {
+    val k: usize = stage_verbatim(e, s, slen);
+    if (k == slen) { ret err[WriteError].ok{}; }
+    ret escape_bytes(e, ESCAPE_VERBATIM, ?s[k], slen - k);
+}
+
 fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     if (v.kind == NULL) { ret put(e, "null", 4); }
 
@@ -100,7 +109,7 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     if (v.kind == STRING) {
         val err_open: err[WriteError] = put_byte(e, '"');
         if (sel err_open.err) { ret err_open; }
-        val err_body: err[WriteError] = escape_bytes(e, ESCAPE_VERBATIM, v.data.text.at::*u8, v.data.text.len);
+        val err_body: err[WriteError] = put_body(e, v.data.text.at::*u8, v.data.text.len);
         if (sel err_body.err) { ret err_body; }
         ret put_byte(e, '"');
     }
@@ -135,9 +144,11 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
             }
             val err_put_byte: err[WriteError] = put_byte(e, '"');
             if (sel err_put_byte.err) { ret err_put_byte; }
-            val err_key: err[WriteError] = escape_bytes(e, ESCAPE_VERBATIM, m.key::*u8, m.key_len);
+            val err_key: err[WriteError] = put_body(e, m.key::*u8, m.key_len);
             if (sel err_key.err) { ret err_key; }
-            val err_colon: err[WriteError] = put(e, "\":", 2);
+            val err_quote: err[WriteError] = put_byte(e, '"');
+            if (sel err_quote.err) { ret err_quote; }
+            val err_colon: err[WriteError] = put_byte(e, ':');
             if (sel err_colon.err) { ret err_colon; }
             val err_elem: err[WriteError] = emit_value(e, ?m.v);
             if (sel err_elem.err) { ret err_elem; }

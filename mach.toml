@@ -67,5 +67,5 @@ simd = "scalarize"
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^10.0.0"
-pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
+version = "^10.13.0"
+pin = "2f1b11b1feffe6dc171bc36eaeb5d4b5f456dd84"

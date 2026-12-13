@@ -97,11 +97,13 @@ pub rec Member {
 }
 
 # whether a value owns container storage dnit must walk
+#[inline("always")]
 fun is_container(v: *Value) bool {
     ret v.kind == ARRAY || v.kind == OBJECT;
 }
 
 # keep the first refusal of a release that goes on past it
+#[inline("always")]
 fun note(failed: *bool, cause: *allocator.Error, e: err[allocator.Error]) {
     if (sel e.err) {
         if (!@failed) {
@@ -188,6 +190,7 @@ pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocato
 }
 
 # room for one more member, doubling the storage when it is full
+#[inline("always")]
 fun reserve_one(alloc: *allocator.Allocator, v: *Value, count: usize, cap: usize) err[allocator.Error] {
     if (count < cap) { ret err[allocator.Error].ok{}; }
     var grown: usize = cap * 2;
