@@ -89,22 +89,29 @@ fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
 }
 
 # claim the next stack entry, doubling the stack when it is full
+#[inline("always")]
 fun push(p: *Parser) err[JsonError] {
-    if (p.top == p.cap) {
-        var moved: res[*Member, allocator.Error];
-        var cap:   usize = p.cap * 2;
-        if (p.cap == 0) {
-            cap   = 16;
-            moved = allocator.allocate[Member](p.alloc, cap);
-        }
-        or {
-            moved = allocator.reallocate[Member](p.alloc, p.stack, p.cap, cap);
-        }
-        if (sel moved.err) { ret err[JsonError].err{JsonError.alloc{moved.err}}; }
-        p.stack = moved.ok;
-        p.cap   = cap;
+    if (p.top < p.cap) {
+        p.top = p.top + 1;
+        ret err[JsonError].ok{};
     }
-    p.top = p.top + 1;
+    ret grow(p);
+}
+
+fun grow(p: *Parser) err[JsonError] {
+    var moved: res[*Member, allocator.Error];
+    var cap:   usize = p.cap * 2;
+    if (p.cap == 0) {
+        cap   = 16;
+        moved = allocator.allocate[Member](p.alloc, cap);
+    }
+    or {
+        moved = allocator.reallocate[Member](p.alloc, p.stack, p.cap, cap);
+    }
+    if (sel moved.err) { ret err[JsonError].err{JsonError.alloc{moved.err}}; }
+    p.stack = moved.ok;
+    p.cap   = cap;
+    p.top   = p.top + 1;
     ret err[JsonError].ok{};
 }
 

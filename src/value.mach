@@ -97,11 +97,13 @@ pub rec Member {
 }
 
 # whether a value owns container storage dnit must walk
+#[inline("always")]
 fun is_container(v: *Value) bool {
     ret v.kind == ARRAY || v.kind == OBJECT;
 }
 
 # keep the first refusal of a release that goes on past it
+#[inline("always")]
 fun note(failed: *bool, cause: *allocator.Error, e: err[allocator.Error]) {
     if (sel e.err) {
         if (!@failed) {

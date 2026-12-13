@@ -42,7 +42,14 @@ pub rec Parser {
     cap:   usize;
 }
 
+# move the cursor past whitespace, at once when there is none, as in compact text
+#[inline("always")]
 pub fun skip_ws(p: *Parser) {
+    if (p.pos < p.len && p.src[p.pos] > ' ') { ret; }
+    skip_ws_run(p);
+}
+
+fun skip_ws_run(p: *Parser) {
     var pos: usize = p.pos;
     for (pos < p.len) {
         val c: u8 = p.src[pos];
@@ -90,19 +97,81 @@ fun is_digit(c: u8) bool {
     ret c >= '0' && c <= '9';
 }
 
+# whether a u64 may be loaded from any address, so the scanners read eight bytes at a time
+val WORDS: bool = $mach.build.arch == $mach.arch.x86_64 || $mach.build.arch == $mach.arch.aarch64;
+
+# the eight bytes at pos as a little-endian word, pos + 8 within the input
+#[inline("always")]
+fun word_at(src: *u8, pos: usize) u64 {
+    ret ((src::usize + pos)::*u64)[0];
+}
+
+# whether all eight bytes of a word are ascii digits
+#[inline("always")]
+fun eight_digits(w: u64) bool {
+    ret ((w & 0xF0F0F0F0F0F0F0F0) | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4)) == 0x3333333333333333;
+}
+
+# the value of eight ascii digits in a word, the first digit in its low byte
+#[inline("always")]
+fun eight_value(w: u64) u64 {
+    var v: u64 = w - 0x3030303030303030;
+    v = v * 10 + (v >> 8);
+    v = ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32;
+    ret v & 0xFFFFFFFF;
+}
+
 # the most significant digits a float keeps for std's scaled conversion
-val KEPT_DIGITS: i64 = 19;
+val KEPT_DIGITS: usize = 19;
 
 # an exponent past this decides the float alone, so its digits stop accumulating
 val EXP_CAP: i64 = 100000;
 
+# a float's leading significant digits and the power of ten of the last kept one
+# ---
+# d:     at most KEPT_DIGITS digits
+# e10:   the power of ten of d's last digit
+# trunc: a non-zero digit was dropped past them
+rec Digits {
+    d:     u64;
+    e10:   i64;
+    trunc: bool;
+}
+
+# the leading significant digits of a number's integer and fraction digits, past its leading zeros
+fun significant(src: *u8, whole: usize, int_end: usize, frac: usize, frac_end: usize) Digits {
+    var out: Digits;
+    var nd:  usize = 0;
+    var pos: usize = whole;
+    for (pos < frac_end) {
+        if (pos == int_end) {
+            pos = frac;
+            if (pos >= frac_end) { brk; }
+        }
+        val c:        u8   = src[pos] - '0';
+        val fraction: bool = pos >= frac;
+        if (nd < KEPT_DIGITS) {
+            out.d = out.d * 10 + c::u64;
+            if (out.d != 0) { nd = nd + 1; }
+            if (fraction)   { out.e10 = out.e10 - 1; }
+        }
+        or {
+            out.trunc = out.trunc || c != 0;
+            if (!fraction) { out.e10 = out.e10 + 1; }
+        }
+        pos = pos + 1;
+    }
+    ret out;
+}
+
 # parse a JSON number (RFC 8259): optional minus, integer part, optional fraction
 # and optional exponent
 #
-# one pass checks the grammar and gathers the leading significant digits and
-# their power of ten, which std's scaled conversion rounds correctly. only a
-# float whose dropped digits could change the rounding is read again, by
-# parse_f64_len over the span. an integer-looking number yields an i64.
+# one pass checks the grammar and gathers the digits, which up to nineteen of
+# them std's scaled conversion rounds correctly from the digits and their power
+# of ten. a longer one has its leading significant digits taken again, and is
+# read by parse_f64_len only when its dropped digits could change the rounding.
+# an integer-looking number yields an i64.
 pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
     val src:      *u8   = p.src;
     val len:      usize = p.len;
@@ -110,12 +179,7 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
     var pos:      usize = start;
     var neg:      bool  = false;
     var is_float: bool  = false;
-    # d holds the kept significant digits, nd how many, e10 the power of ten of the last
-    var n:     i64  = 0;
-    var d:     u64  = 0;
-    var nd:    i64  = 0;
-    var e10:   i64  = 0;
-    var trunc: bool = false;
+    var d:        u64   = 0;
 
     if (src[pos] == '-') {
         neg = true;
@@ -124,39 +188,35 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
 
     val whole: usize = pos;
     for (pos < len && is_digit(src[pos])) {
-        val c: u8 = src[pos] - '0';
-        n = n * 10 + c::i64;
-        if (nd < KEPT_DIGITS) {
-            d = d * 10 + c::u64;
-            if (d != 0) { nd = nd + 1; }
-        }
-        or {
-            e10   = e10 + 1;
-            trunc = trunc || c != 0;
-        }
+        d   = d * 10 + (src[pos] - '0')::u64;
         pos = pos + 1;
     }
     if (pos == whole) { ret syntax_at(pos); }
+    val int_end:  usize = pos;
+    var frac:     usize = pos;
+    var frac_end: usize = pos;
 
     if (pos < len && src[pos] == '.') {
         is_float = true;
         pos      = pos + 1;
-        val frac: usize = pos;
+        frac     = pos;
+        # a fraction's digits come eight at a time where the input allows
+        if (WORDS && pos + 8 <= len) {
+            val w: u64 = word_at(src, pos);
+            if (eight_digits(w)) {
+                d   = d * 100000000 + eight_value(w);
+                pos = pos + 8;
+            }
+        }
         for (pos < len && is_digit(src[pos])) {
-            val c: u8 = src[pos] - '0';
-            if (nd < KEPT_DIGITS) {
-                d   = d * 10 + c::u64;
-                e10 = e10 - 1;
-                if (d != 0) { nd = nd + 1; }
-            }
-            or {
-                trunc = trunc || c != 0;
-            }
+            d   = d * 10 + (src[pos] - '0')::u64;
             pos = pos + 1;
         }
         if (pos == frac) { ret syntax_at(pos); }
+        frac_end = pos;
     }
 
+    var x: i64 = 0;
     if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
         is_float = true;
         pos      = pos + 1;
@@ -166,36 +226,40 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
             pos  = pos + 1;
         }
         val digits: usize = pos;
-        var x:      i64   = 0;
         for (pos < len && is_digit(src[pos])) {
             if (x < EXP_CAP) { x = x * 10 + (src[pos] - '0')::i64; }
             pos = pos + 1;
         }
         if (pos == digits) { ret syntax_at(pos); }
         if (eneg)          { x = 0 - x; }
-        e10 = e10 + x;
     }
     p.pos = pos;
 
-    if (is_float) {
-        var bits: u64 = scale.parse(ieee.F64, d, e10)::u64;
-        if (trunc && scale.parse(ieee.F64, d + 1, e10)::u64 != bits) {
-            # the dropped digits decide the rounding, which only the exact parse can settle
-            val span:              str                  = (src::usize + start)::str;
-            val res_parse_f64_len: res[f64, ParseError] = parse_f64_len(span, pos - start);
-            if (sel res_parse_f64_len.err) { ret syntax_at(start); }
-            bits = res_parse_f64_len.ok:~u64;
-        }
-        or (neg) {
-            bits = bits | SIGN;
-        }
-        @out = Value{kind: NUMBER, flag: 1, data: Payload{float: bits:~f64}};
+    if (!is_float) {
+        # the digits wrap as an i64 would
+        var n: i64 = d:~i64;
+        if (neg) { n = 0 - n; }
+        @out = Value{kind: NUMBER, data: Payload{int: n}};
         ret err[JsonError].ok{};
     }
 
-    if (neg) { n = 0 - n; }
-
-    @out = Value{kind: NUMBER, data: Payload{int: n}};
+    var g: Digits = Digits{d: d, e10: x - (frac_end - frac)::i64};
+    if ((int_end - whole) + (frac_end - frac) > KEPT_DIGITS) {
+        g     = significant(src, whole, int_end, frac, frac_end);
+        g.e10 = g.e10 + x;
+    }
+    var bits: u64 = scale.parse(ieee.F64, g.d, g.e10)::u64;
+    if (g.trunc && scale.parse(ieee.F64, g.d + 1, g.e10)::u64 != bits) {
+        # the dropped digits decide the rounding, which only the exact parse can settle
+        val span:              str                  = (src::usize + start)::str;
+        val res_parse_f64_len: res[f64, ParseError] = parse_f64_len(span, pos - start);
+        if (sel res_parse_f64_len.err) { ret syntax_at(start); }
+        bits = res_parse_f64_len.ok:~u64;
+    }
+    or (neg) {
+        bits = bits | SIGN;
+    }
+    @out = Value{kind: NUMBER, flag: 1, data: Payload{float: bits:~f64}};
     ret err[JsonError].ok{};
 }
 
