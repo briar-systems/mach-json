@@ -9,6 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+### Changed
+
+- **Breaking:** a document's containers live in a pool the document owns, drawn from its allocator in chunks and handed out by an inline bump with no `Allocator` call. The first chunk is sized from the input. A `Value` is sixteen bytes, its kind, flag and length packed in one tag, and an object member is a key value beside its value. `Span`, `Items` and `Members` are removed, `Value` and `Member` change shape, and a string or container holds at most `MAX_LEN` (2^48 - 1) bytes or entries. No function signature changes.
+- The parser reads arrays and objects in loops of their own and scalars in place, recursing only into nested containers. Builders store an append that fits and move growth out of line. The writer holds its cursor in a local, emits scalars in place and writes floats straight into its buffer through std's `format.put_f64`. std 10.17 or newer is required.
+- Against C/Gcc on LangArena, Json::ParseDom and ParseMapping go from about 2.5x to 1.96x in cycles, and Generate from 2.4x to 1.81x (#45, in part).
+
 ## [0.3.0] - 2026-12-14
 
 ### Changed
