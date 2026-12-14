@@ -69,33 +69,36 @@ pub fun parse(src: *u8, src_len: usize, alloc: *allocator.Allocator) res[Documen
 fun parse_document(p: *Parser, root: *Value) err[JsonError] {
     val err_push: err[JsonError] = push(p);
     if (sel err_push.err) { ret err_push; }
-    skip_ws(p);
-    val err_value: err[JsonError] = parse_value(p, 0, 0);
-    if (sel err_value.err) { ret err_value; }
+    val read: res[usize, JsonError] = parse_value(p, 0, 0, 0);
+    if (sel read.err) { ret err[JsonError].err{read.err}; }
     @root = p.stack[0].v;
 
-    skip_ws(p);
-    if (p.pos < p.len) { ret syntax_at(p.pos); }
+    val pos: usize = skip_ws(p.src, p.len, read.ok);
+    if (pos < p.len) { ret err[JsonError].err{JsonError.syntax{pos}}; }
     ret err[JsonError].ok{};
 }
 
-# parse the value at the cursor into stack entry at
+# parse the value at pos into stack entry at
 #
 # entries are addressed by index, since a nested container may move the stack.
-fun parse_value(p: *Parser, depth: usize, at: usize) err[JsonError] {
-    skip_ws(p);
-    if (p.pos >= p.len) { ret syntax_at(p.pos); }
+# ---
+# ret: the position past the value, or the failure
+fun parse_value(p: *Parser, depth: usize, at: usize, start: usize) res[usize, JsonError] {
+    val src: *u8   = p.src;
+    val len: usize = p.len;
+    val pos: usize = skip_ws(src, len, start);
+    if (pos >= len) { ret syntax_at(pos); }
 
-    val c: u8 = p.src[p.pos];
+    val c: u8 = src[pos];
 
-    if (c == 'n')                           { ret parse_null(p, ?p.stack[at].v); }
-    if (c == 't' || c == 'f')               { ret parse_bool(p, ?p.stack[at].v); }
-    if (c == '"')                           { ret parse_string(p, ?p.stack[at].v); }
-    if (c == '[')                           { ret parse_container(p, depth + 1, at, ARRAY); }
-    if (c == '{')                           { ret parse_container(p, depth + 1, at, OBJECT); }
-    if (c == '-' || (c >= '0' && c <= '9')) { ret parse_number(p, ?p.stack[at].v); }
+    if (c == '"')                           { ret parse_string(src, len, pos, ?p.stack[at].v); }
+    if (c == '-' || (c >= '0' && c <= '9')) { ret parse_number(src, len, pos, ?p.stack[at].v); }
+    if (c == '{')                           { ret parse_container(p, depth + 1, at, OBJECT, pos); }
+    if (c == '[')                           { ret parse_container(p, depth + 1, at, ARRAY, pos); }
+    if (c == 't' || c == 'f')               { ret parse_bool(src, len, pos, ?p.stack[at].v); }
+    if (c == 'n')                           { ret parse_null(src, len, pos, ?p.stack[at].v); }
 
-    ret syntax_at(p.pos);
+    ret syntax_at(pos);
 }
 
 # claim the next stack entry, doubling the stack when it is full
@@ -127,9 +130,9 @@ fun grow(p: *Parser) err[JsonError] {
 
 # drop the members gathered above base and report the failure; their storage
 # stays in the arena parse releases
-fun abandon(p: *Parser, base: usize, e: JsonError) err[JsonError] {
+fun abandon(p: *Parser, base: usize, e: JsonError) res[usize, JsonError] {
     p.top = base;
-    ret err[JsonError].err{e};
+    ret res[usize, JsonError].err{e};
 }
 
 # move the members gathered above base into storage of their exact count, as
@@ -141,13 +144,13 @@ fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
     var v: Value = Value{kind: kind};
     if (n > 0 && kind == OBJECT) {
         val res_members: res[*Member, allocator.Error] = allocator.allocate[Member](p.tree, n);
-        if (sel res_members.err) { ret abandon(p, base, JsonError.alloc{res_members.err}); }
+        if (sel res_members.err) { ret err[JsonError].err{JsonError.alloc{res_members.err}}; }
         raw_copy(res_members.ok::ptr, (?p.stack[base])::ptr, n * $size_of(Member));
         v.data.members = Members{at: res_members.ok, count: n, cap: n};
     }
     or (n > 0) {
         val res_items: res[*Value, allocator.Error] = allocator.allocate[Value](p.tree, n);
-        if (sel res_items.err) { ret abandon(p, base, JsonError.alloc{res_items.err}); }
+        if (sel res_items.err) { ret err[JsonError].err{JsonError.alloc{res_items.err}}; }
         val items: *Value = res_items.ok;
         var i:     usize  = 0;
         for (i < n) {
@@ -161,54 +164,61 @@ fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
     ret err[JsonError].ok{};
 }
 
-# parse an array or object, its members gathered on the stack until it closes
-fun parse_container(p: *Parser, depth: usize, at: usize, kind: Kind) err[JsonError] {
-    if (depth > MAX_DEPTH) { ret err[JsonError].err{JsonError.depth{p.pos}}; }
-    var closer: u8 = ']';
+# parse an array or object at pos, its members gathered on the stack until it
+# closes
+#
+# the cursor stays in a local, written nowhere until the container's end
+# returns it.
+# ---
+# ret: the position past the container, or the failure
+fun parse_container(p: *Parser, depth: usize, at: usize, kind: Kind, start: usize) res[usize, JsonError] {
+    if (depth > MAX_DEPTH) { ret res[usize, JsonError].err{JsonError.depth{start}}; }
+    val src:    *u8   = p.src;
+    val len:    usize = p.len;
+    var closer: u8    = ']';
     if (kind == OBJECT) { closer = '}'; }
-    p.pos = p.pos + 1;
     val base: usize = p.top;
 
-    skip_ws(p);
-    if (p.pos < p.len && p.src[p.pos] == closer) {
-        p.pos = p.pos + 1;
-        ret close(p, base, at, kind);
+    var pos: usize = skip_ws(src, len, start + 1);
+    if (pos < len && src[pos] == closer) {
+        val err_empty: err[JsonError] = close(p, base, at, kind);
+        if (sel err_empty.err) { ret abandon(p, base, err_empty.err); }
+        ret res[usize, JsonError].ok{pos + 1};
     }
 
-    for (p.pos < p.len) {
+    for (pos < len) {
         var key:     str;
         var key_len: usize;
         if (kind == OBJECT) {
-            skip_ws(p);
-            if (p.pos >= p.len || p.src[p.pos] != '"') { ret abandon(p, base, JsonError.syntax{p.pos}); }
-            val err_key: err[JsonError] = scan_string(p, ?key, ?key_len);
-            if (sel err_key.err) { ret abandon(p, base, err_key.err); }
-            skip_ws(p);
-            if (p.pos >= p.len || p.src[p.pos] != ':') { ret abandon(p, base, JsonError.syntax{p.pos}); }
-            p.pos = p.pos + 1;
+            pos = skip_ws(src, len, pos);
+            if (pos >= len || src[pos] != '"') { ret abandon(p, base, JsonError.syntax{pos}); }
+            val read_key: res[usize, JsonError] = scan_string(src, len, pos, ?key, ?key_len);
+            if (sel read_key.err) { ret abandon(p, base, read_key.err); }
+            pos = skip_ws(src, len, read_key.ok);
+            if (pos >= len || src[pos] != ':') { ret abandon(p, base, JsonError.syntax{pos}); }
+            pos = pos + 1;
         }
 
         val err_push: err[JsonError] = push(p);
         if (sel err_push.err) { ret abandon(p, base, err_push.err); }
-        val slot:       usize          = p.top - 1;
-        val err_member: err[JsonError] = parse_value(p, depth, slot);
-        if (sel err_member.err) {
-            ret abandon(p, base, err_member.err);
-        }
+        val slot:        usize                 = p.top - 1;
+        val read_member: res[usize, JsonError] = parse_value(p, depth, slot, pos);
+        if (sel read_member.err) { ret abandon(p, base, read_member.err); }
         p.stack[slot].key     = key;
         p.stack[slot].key_len = key_len;
 
-        skip_ws(p);
-        if (p.pos >= p.len) { ret abandon(p, base, JsonError.syntax{p.pos}); }
-        if (p.src[p.pos] == closer) {
-            p.pos = p.pos + 1;
-            ret close(p, base, at, kind);
+        pos = skip_ws(src, len, read_member.ok);
+        if (pos >= len) { ret abandon(p, base, JsonError.syntax{pos}); }
+        if (src[pos] == closer) {
+            val err_close: err[JsonError] = close(p, base, at, kind);
+            if (sel err_close.err) { ret abandon(p, base, err_close.err); }
+            ret res[usize, JsonError].ok{pos + 1};
         }
-        if (p.src[p.pos] != ',') { ret abandon(p, base, JsonError.syntax{p.pos}); }
-        p.pos = p.pos + 1;
+        if (src[pos] != ',') { ret abandon(p, base, JsonError.syntax{pos}); }
+        pos = pos + 1;
     }
 
-    ret abandon(p, base, JsonError.syntax{p.pos});
+    ret abandon(p, base, JsonError.syntax{pos});
 }
 
 $if (capability.HOSTED) {

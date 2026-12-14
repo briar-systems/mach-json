@@ -2,6 +2,7 @@
 
 use json.buffer.BufWriter;
 use json.buffer.bufw_put;
+use json.escape.ESCAPES;
 use json.escape.ESCAPE_VERBATIM;
 use json.escape.escape_bytes;
 use json.escape.stage_verbatim;
@@ -24,6 +25,7 @@ use json.value.Value;
 use std.io.writer;
 use std.io.writer.WriteError;
 use std.system.capability;
+use std.types.bool.bool;
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
@@ -93,6 +95,42 @@ fun put_body(e: *Emit, s: *u8, slen: usize) err[WriteError] {
     ret escape_bytes(e, ESCAPE_VERBATIM, ?s[k], slen - k);
 }
 
+# stage a quoted string straight into the stage's free room, a comma before it
+# and a colon after it as asked, when the room holds them and the string needs
+# no escape; false leaves the stage as it was
+#
+# the cursor is held in a local while the bytes go in, so their stores never
+# make it read the emission again.
+#[inline("always")]
+fun stage_quoted(e: *Emit, comma: bool, s: *u8, slen: usize, colon: bool) bool {
+    val room: usize = e.cap - e.len;
+    if (slen > room || room - slen < 4) { ret false; }
+    val dst: *u8   = ?e.stage[e.len];
+    var n:   usize = 0;
+    if (comma) {
+        dst[0] = ',';
+        n      = 1;
+    }
+    dst[n] = '"';
+    n      = n + 1;
+    var k: usize = 0;
+    for (k < slen) {
+        val c: u8 = s[k];
+        if ((ESCAPES[c::usize] & 1) != 0) { ret false; }
+        dst[n + k] = c;
+        k          = k + 1;
+    }
+    n      = n + slen;
+    dst[n] = '"';
+    n      = n + 1;
+    if (colon) {
+        dst[n] = ':';
+        n      = n + 1;
+    }
+    e.len = e.len + n;
+    ret true;
+}
+
 fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     if (v.kind == NULL) { ret put(e, "null", 4); }
 
@@ -107,6 +145,7 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     }
 
     if (v.kind == STRING) {
+        if (stage_quoted(e, false, v.data.text.at::*u8, v.data.text.len, false)) { ret err[WriteError].ok{}; }
         val err_open: err[WriteError] = put_byte(e, '"');
         if (sel err_open.err) { ret err_open; }
         val err_body: err[WriteError] = put_body(e, v.data.text.at::*u8, v.data.text.len);
@@ -138,18 +177,10 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
         var i:       usize   = 0;
         for (i < members.count) {
             val m: *Member = ?members.at[i];
-            if (i > 0) {
-                val err_sep: err[WriteError] = put_byte(e, ',');
-                if (sel err_sep.err) { ret err_sep; }
+            if (!stage_quoted(e, i > 0, m.key::*u8, m.key_len, true)) {
+                val err_key: err[WriteError] = put_key(e, i > 0, m);
+                if (sel err_key.err) { ret err_key; }
             }
-            val err_put_byte: err[WriteError] = put_byte(e, '"');
-            if (sel err_put_byte.err) { ret err_put_byte; }
-            val err_key: err[WriteError] = put_body(e, m.key::*u8, m.key_len);
-            if (sel err_key.err) { ret err_key; }
-            val err_quote: err[WriteError] = put_byte(e, '"');
-            if (sel err_quote.err) { ret err_quote; }
-            val err_colon: err[WriteError] = put_byte(e, ':');
-            if (sel err_colon.err) { ret err_colon; }
             val err_elem: err[WriteError] = emit_value(e, ?m.v);
             if (sel err_elem.err) { ret err_elem; }
             i = i + 1;
@@ -158,6 +189,21 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     }
 
     ret err[WriteError].ok{};
+}
+
+# a member's comma, quoted key and colon a byte at a time, as the stage takes them
+fun put_key(e: *Emit, comma: bool, m: *Member) err[WriteError] {
+    if (comma) {
+        val err_sep: err[WriteError] = put_byte(e, ',');
+        if (sel err_sep.err) { ret err_sep; }
+    }
+    val err_put_byte: err[WriteError] = put_byte(e, '"');
+    if (sel err_put_byte.err) { ret err_put_byte; }
+    val err_key: err[WriteError] = put_body(e, m.key::*u8, m.key_len);
+    if (sel err_key.err) { ret err_key; }
+    val err_quote: err[WriteError] = put_byte(e, '"');
+    if (sel err_quote.err) { ret err_quote; }
+    ret put_byte(e, ':');
 }
 
 $if (capability.HOSTED) {
@@ -212,7 +258,6 @@ $if (capability.HOSTED) {
     use std.allocator;
     use std.allocator.page;
     use std.allocator.testing;
-    use std.types.bool.bool;
     use std.types.bool.false;
     use std.types.bool.true;
     use std.types.option.opt;
