@@ -105,8 +105,8 @@ pub rec Member {
 # cannot outlive that document or be released alone. scalars and strings hold
 # no storage of their own (a string borrows its bytes). the fields are the
 # library's layout and may change in any release: reach the root through
-# document_root. a document is used through a pointer once made, never
-# copied, since a copy would share its arena.
+# document_root. a document may be moved, as out of parse's result, but two
+# live copies would share one arena, so only one may be used and released.
 # ---
 # arena: the document's container storage, drawn from the allocator it was
 #        made with
