@@ -270,10 +270,7 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
 val SIGN: u64 = 0x8000000000000000;
 
 # read a string token, its raw bytes between the quotes left in the input
-# ---
-# s:    receives the first byte after the opening quote
-# slen: receives the byte length up to the closing quote
-pub fun scan_string(p: *Parser, s: *str, slen: *usize) err[JsonError] {
+pub fun parse_string(p: *Parser, out: *Value) err[JsonError] {
     val src:   *u8   = p.src;
     val len:   usize = p.len;
     val start: usize = p.pos + 1;
@@ -282,8 +279,7 @@ pub fun scan_string(p: *Parser, s: *str, slen: *usize) err[JsonError] {
     for (pos < len) {
         val c: u8 = src[pos];
         if (c == '"') {
-            @slen = pos - start;
-            @s    = (src::usize + start)::str;
+            @out  = Value{tag: tag_of(STRING, 0, pos - start), data: Payload{text: (src::usize + start)::str}};
             p.pos = pos + 1;
             ret err[JsonError].ok{};
         }
@@ -296,13 +292,4 @@ pub fun scan_string(p: *Parser, s: *str, slen: *usize) err[JsonError] {
     }
 
     ret syntax_at(len);
-}
-
-pub fun parse_string(p: *Parser, out: *Value) err[JsonError] {
-    var s:        str;
-    var slen:     usize;
-    val err_scan: err[JsonError] = scan_string(p, ?s, ?slen);
-    if (sel err_scan.err) { ret err_scan; }
-    @out = Value{tag: tag_of(STRING, 0, slen), data: Payload{text: s}};
-    ret err[JsonError].ok{};
 }
