@@ -6,7 +6,7 @@
 # this module hosts two emission surfaces over one escape core:
 #
 #   - the tree emitter (parse/emit/write_value): parses JSON text into a
-#     Document, a tree of Value nodes in an arena the document owns, and emits
+#     Document, a tree of Value nodes in a pool the document owns, and emits
 #     a Value back to JSON text. strings are zero-copy pointers into the
 #     original input buffer (escape sequences are not unescaped: str_val holds
 #     the raw on-wire bytes); the caller must keep the input alive while the
