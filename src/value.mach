@@ -199,12 +199,9 @@ pub fun reserve(doc: *Document, v: *Value, cap: usize) err[allocator.Error] {
     ret err[allocator.Error].ok{};
 }
 
-# room for one more member, doubling the storage when it is full
-#[inline("always")]
-fun reserve_one(doc: *Document, v: *Value) err[allocator.Error] {
-    val count: usize = len_of(v);
+# double a full container's storage, from four members when it has none
+fun grow_full(doc: *Document, v: *Value) err[allocator.Error] {
     val cap:   usize = cap_of(v.data.items::ptr);
-    if (count < cap) { ret err[allocator.Error].ok{}; }
     var grown: usize = cap * 2;
     if (cap == 0) { grown = 4; }
     ret reserve(doc, v, grown);
@@ -220,7 +217,18 @@ fun reserve_one(doc: *Document, v: *Value) err[allocator.Error] {
 # child: the element
 # ret:   ok, or the allocator's refusal
 pub fun array_append(doc: *Document, v: *Value, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(doc, v);
+    val count: usize = len_of(v);
+    if (count < cap_of(v.data.items::ptr)) {
+        v.data.items[count] = child;
+        set_len(v, count + 1);
+        ret err[allocator.Error].ok{};
+    }
+    ret array_append_grown(doc, v, child);
+}
+
+# array_append once the array is full, apart so the room's path saves nothing
+fun array_append_grown(doc: *Document, v: *Value, child: Value) err[allocator.Error] {
+    val err_room: err[allocator.Error] = grow_full(doc, v);
     if (sel err_room.err) { ret err_room; }
     val count: usize = len_of(v);
     v.data.items[count] = child;
@@ -240,7 +248,18 @@ pub fun array_append(doc: *Document, v: *Value, child: Value) err[allocator.Erro
 # child:   the member's value
 # ret:     ok, or the allocator's refusal
 pub fun object_append(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(doc, v);
+    val count: usize = len_of(v);
+    if (count < cap_of(v.data.items::ptr)) {
+        v.data.members[count] = Member{key: make_string(key, key_len), v: child};
+        set_len(v, count + 1);
+        ret err[allocator.Error].ok{};
+    }
+    ret object_append_grown(doc, v, key, key_len, child);
+}
+
+# object_append once the object is full, apart so the room's path saves nothing
+fun object_append_grown(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
+    val err_room: err[allocator.Error] = grow_full(doc, v);
     if (sel err_room.err) { ret err_room; }
     val count: usize = len_of(v);
     v.data.members[count] = Member{key: make_string(key, key_len), v: child};
@@ -294,6 +313,7 @@ pub fun value_is_bool(v: *Value) bool {
 }
 
 # check if a value is a number
+#[inline("always")]
 pub fun value_is_number(v: *Value) bool {
     ret value_kind(v) == NUMBER;
 }
@@ -304,11 +324,13 @@ pub fun value_is_string(v: *Value) bool {
 }
 
 # check if a value is an array
+#[inline("always")]
 pub fun value_is_array(v: *Value) bool {
     ret value_kind(v) == ARRAY;
 }
 
 # check if a value is an object
+#[inline("always")]
 pub fun value_is_object(v: *Value) bool {
     ret value_kind(v) == OBJECT;
 }
@@ -316,6 +338,7 @@ pub fun value_is_object(v: *Value) bool {
 # get the boolean value
 # ---
 # ret: true for a true BOOL, false for anything else
+#[inline("always")]
 pub fun value_bool(v: *Value) bool {
     ret value_kind(v) == BOOL && flag_of(v) != 0;
 }
@@ -324,6 +347,7 @@ pub fun value_bool(v: *Value) bool {
 #
 # true for a number with a fraction or exponent, false for an integer-looking
 # number; selects whether to read it with value_float or value_number.
+#[inline("always")]
 pub fun value_is_float(v: *Value) bool {
     ret value_kind(v) == NUMBER && flag_of(v) != 0;
 }
@@ -342,6 +366,7 @@ pub fun value_number(v: *Value) i64 {
 # returns the float value for a number parsed as a float, or the integer value
 # widened to f64 for an integer number, so it is defined for any NUMBER.
 # anything else reads as 0.
+#[inline("always")]
 pub fun value_float(v: *Value) f64 {
     if (value_kind(v) != NUMBER) { ret 0.0; }
     if (flag_of(v) != 0)         { ret v.data.float; }
@@ -369,6 +394,7 @@ pub fun value_string(v: *Value, len: *usize) *u8 {
 # get the number of children (array elements or object entries)
 #
 # 0 for a scalar.
+#[inline("always")]
 pub fun value_count(v: *Value) usize {
     val kind: Kind = value_kind(v);
     if (kind == ARRAY || kind == OBJECT) { ret len_of(v); }
