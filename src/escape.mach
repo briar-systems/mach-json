@@ -57,7 +57,7 @@ pub fun escape_unit(e: *Emit, policy: EscapePolicy, s: *u8, i: usize) res[usize,
 }
 
 # per byte, which policies escape it: bit 0 under ESCAPE_VERBATIM, bit 1 under ESCAPE_ENSURE_ASCII
-val ESCAPES: [256]u8 = [256]u8{
+pub val ESCAPES: [256]u8 = [256]u8{
     3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
     0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0,
