@@ -134,15 +134,17 @@ fun stage_quoted(e: *Emit, comma: bool, s: *u8, slen: usize, colon: bool) bool {
     ret true;
 }
 
+# a value, a container written by a call and a scalar in place
+#[inline("always")]
 fun emit_value(e: *Emit, v: *Value) err[WriteError] {
     val kind: Kind = value_kind(v);
-    if (kind == NULL) { ret put(e, "null", 4); }
+    if (kind == OBJECT) { ret emit_object(e, v); }
+    if (kind == ARRAY)  { ret emit_array(e, v); }
+    ret emit_scalar(e, v, kind);
+}
 
-    if (kind == BOOL) {
-        if (value_bool(v)) { ret put(e, "true", 4); }
-        ret put(e, "false", 5);
-    }
-
+#[inline("always")]
+fun emit_scalar(e: *Emit, v: *Value, kind: Kind) err[WriteError] {
     if (kind == NUMBER) {
         if (value_is_float(v)) { ret put_f64(e, v.data.float); }
         ret put_i64(e, v.data.int);
@@ -152,51 +154,61 @@ fun emit_value(e: *Emit, v: *Value) err[WriteError] {
         val s:    *u8   = v.data.text::*u8;
         val slen: usize = len_of(v);
         if (stage_quoted(e, false, s, slen, false)) { ret err[WriteError].ok{}; }
-        val err_open: err[WriteError] = put_byte(e, '"');
-        if (sel err_open.err) { ret err_open; }
-        val err_body: err[WriteError] = put_body(e, s, slen);
-        if (sel err_body.err) { ret err_body; }
-        ret put_byte(e, '"');
+        ret put_string(e, s, slen);
     }
 
-    if (kind == ARRAY) {
-        val err_open: err[WriteError] = put_byte(e, '[');
-        if (sel err_open.err) { ret err_open; }
-        val items: *Value = v.data.items;
-        val count: usize  = len_of(v);
-        var i:     usize  = 0;
-        for (i < count) {
-            if (i > 0) {
-                val err_sep: err[WriteError] = put_byte(e, ',');
-                if (sel err_sep.err) { ret err_sep; }
-            }
-            val err_elem: err[WriteError] = emit_value(e, ?items[i]);
-            if (sel err_elem.err) { ret err_elem; }
-            i = i + 1;
+    if (kind == BOOL) {
+        if (value_bool(v)) { ret put(e, "true", 4); }
+        ret put(e, "false", 5);
+    }
+
+    ret put(e, "null", 4);
+}
+
+# a quoted string a byte at a time, as the stage takes it
+fun put_string(e: *Emit, s: *u8, slen: usize) err[WriteError] {
+    val err_open: err[WriteError] = put_byte(e, '"');
+    if (sel err_open.err) { ret err_open; }
+    val err_body: err[WriteError] = put_body(e, s, slen);
+    if (sel err_body.err) { ret err_body; }
+    ret put_byte(e, '"');
+}
+
+fun emit_array(e: *Emit, v: *Value) err[WriteError] {
+    val err_open: err[WriteError] = put_byte(e, '[');
+    if (sel err_open.err) { ret err_open; }
+    val items: *Value = v.data.items;
+    val count: usize  = len_of(v);
+    var i:     usize  = 0;
+    for (i < count) {
+        if (i > 0) {
+            val err_sep: err[WriteError] = put_byte(e, ',');
+            if (sel err_sep.err) { ret err_sep; }
         }
-        ret put_byte(e, ']');
+        val err_elem: err[WriteError] = emit_value(e, ?items[i]);
+        if (sel err_elem.err) { ret err_elem; }
+        i = i + 1;
     }
+    ret put_byte(e, ']');
+}
 
-    if (kind == OBJECT) {
-        val err_open: err[WriteError] = put_byte(e, '{');
-        if (sel err_open.err) { ret err_open; }
-        val members: *Member = v.data.members;
-        val count:   usize   = len_of(v);
-        var i:       usize   = 0;
-        for (i < count) {
-            val m: *Member = ?members[i];
-            if (!stage_quoted(e, i > 0, m.key.data.text::*u8, len_of(?m.key), true)) {
-                val err_key: err[WriteError] = put_key(e, i > 0, m);
-                if (sel err_key.err) { ret err_key; }
-            }
-            val err_elem: err[WriteError] = emit_value(e, ?m.v);
-            if (sel err_elem.err) { ret err_elem; }
-            i = i + 1;
+fun emit_object(e: *Emit, v: *Value) err[WriteError] {
+    val err_open: err[WriteError] = put_byte(e, '{');
+    if (sel err_open.err) { ret err_open; }
+    val members: *Member = v.data.members;
+    val count:   usize   = len_of(v);
+    var i:       usize   = 0;
+    for (i < count) {
+        val m: *Member = ?members[i];
+        if (!stage_quoted(e, i > 0, m.key.data.text::*u8, len_of(?m.key), true)) {
+            val err_key: err[WriteError] = put_key(e, i > 0, m);
+            if (sel err_key.err) { ret err_key; }
         }
-        ret put_byte(e, '}');
+        val err_elem: err[WriteError] = emit_value(e, ?m.v);
+        if (sel err_elem.err) { ret err_elem; }
+        i = i + 1;
     }
-
-    ret err[WriteError].ok{};
+    ret put_byte(e, '}');
 }
 
 # a member's comma, quoted key and colon a byte at a time, as the stage takes them
