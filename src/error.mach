@@ -9,8 +9,8 @@ use std.types.size.usize;
 #         value_string_decode, not a valid escape); the offset is into the
 #         source given to parse, or into the raw string bytes being decoded
 # depth:  a container at the payload offset nests deeper than MAX_DEPTH
-# alloc:  growing a container's storage was refused; everything the parse had
-#         acquired is released before it reports
+# alloc:  acquiring storage was refused; the document and everything else the
+#         parse had acquired are released before it reports
 pub tag JsonError: u8 {
     syntax: usize;
     depth:  usize;

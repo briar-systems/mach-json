@@ -28,7 +28,8 @@ use std.types.string.str;
 # src:   the input
 # len:   the input's byte length
 # pos:   the next byte to read
-# alloc: the allocator the tree and the stack come from
+# alloc: the allocator the stack comes from
+# tree:  the document arena's allocator, which every container comes from
 # stack: the gathered members, nil until the first one
 # top:   the members in use
 # cap:   the stack's capacity in members
@@ -37,6 +38,7 @@ pub rec Parser {
     len:   usize;
     pos:   usize;
     alloc: *allocator.Allocator;
+    tree:  *allocator.Allocator;
     stack: *Member;
     top:   usize;
     cap:   usize;

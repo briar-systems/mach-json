@@ -10,6 +10,7 @@ use json.scan.scan_string;
 use json.scan.skip_ws;
 use json.scan.syntax_at;
 use json.value.ARRAY;
+use json.value.Document;
 use json.value.Items;
 use json.value.Kind;
 use json.value.Member;
@@ -17,7 +18,9 @@ use json.value.Members;
 use json.value.OBJECT;
 use json.value.Value;
 use json.value.dnit;
+use json.value.document_init;
 use std.allocator;
+use std.allocator.arena;
 use std.memory.raw_copy;
 use std.system.capability;
 use std.types.error.err;
@@ -34,23 +37,33 @@ use std.types.string.str;
 # short of any stack the parser runs on.
 pub val MAX_DEPTH: usize = 128;
 
-# parse JSON text into a Value tree
+# parse JSON text into a document
 #
-# the tree's container storage comes from `alloc`; release it with dnit. a
-# parse that fails part way releases everything it acquired before reporting.
-# every array and object is allocated once, at its exact length, when it closes.
+# the tree's container storage comes from the document's arena, which draws
+# from `alloc`, and every value of the tree is released at once by the
+# document's dnit. a parse that fails releases everything it acquired before
+# reporting. every array and object is allocated once, at its exact length,
+# when it closes.
 # ---
-# src:     pointer to JSON source bytes
+# src:     pointer to JSON source bytes, which must outlive the document since
+#          its strings and keys point into them
 # src_len: length of source in bytes
-# alloc:   allocator for array/object storage
-# ret:     root Value on success, or the failure
-pub fun parse(src: *u8, src_len: usize, alloc: *allocator.Allocator) res[Value, JsonError] {
-    var p:         Parser         = Parser{src: src, len: src_len, alloc: alloc};
-    var root:      Value;
-    val err_parse: err[JsonError] = parse_document(?p, ?root);
-    if (p.cap > 0)         { allocator.deallocate[Member](alloc, p.stack, p.cap); }
-    if (sel err_parse.err) { ret res[Value, JsonError].err{err_parse.err}; }
-    ret res[Value, JsonError].ok{root};
+# alloc:   allocator for the document's arena and the parser's scratch stack
+# ret:     the document on success, or the failure
+pub fun parse(src: *u8, src_len: usize, alloc: *allocator.Allocator) res[Document, JsonError] {
+    var doc:      Document;
+    val err_init: err[allocator.Error] = document_init(?doc, alloc);
+    if (sel err_init.err) { ret res[Document, JsonError].err{JsonError.alloc{err_init.err}}; }
+    var tree: allocator.Allocator;
+    arena.allocator(?tree, ?doc.arena);
+    var p:         Parser         = Parser{src: src, len: src_len, alloc: alloc, tree: ?tree};
+    val err_parse: err[JsonError] = parse_document(?p, ?doc.root);
+    if (p.cap > 0) { allocator.deallocate[Member](alloc, p.stack, p.cap); }
+    if (sel err_parse.err) {
+        dnit(?doc);
+        ret res[Document, JsonError].err{err_parse.err};
+    }
+    ret res[Document, JsonError].ok{doc};
 }
 
 fun parse_document(p: *Parser, root: *Value) err[JsonError] {
@@ -62,10 +75,7 @@ fun parse_document(p: *Parser, root: *Value) err[JsonError] {
     @root = p.stack[0].v;
 
     skip_ws(p);
-    if (p.pos < p.len) {
-        dnit(p.alloc, root);
-        ret syntax_at(p.pos);
-    }
+    if (p.pos < p.len) { ret syntax_at(p.pos); }
     ret err[JsonError].ok{};
 }
 
@@ -115,13 +125,9 @@ fun grow(p: *Parser) err[JsonError] {
     ret err[JsonError].ok{};
 }
 
-# release the members gathered above base and report the failure
+# drop the members gathered above base and report the failure; their storage
+# stays in the arena parse releases
 fun abandon(p: *Parser, base: usize, e: JsonError) err[JsonError] {
-    var i: usize = base;
-    for (i < p.top) {
-        dnit(p.alloc, ?p.stack[i].v);
-        i = i + 1;
-    }
     p.top = base;
     ret err[JsonError].err{e};
 }
@@ -134,13 +140,13 @@ fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
     val n: usize = p.top - base;
     var v: Value = Value{kind: kind};
     if (n > 0 && kind == OBJECT) {
-        val res_members: res[*Member, allocator.Error] = allocator.allocate[Member](p.alloc, n);
+        val res_members: res[*Member, allocator.Error] = allocator.allocate[Member](p.tree, n);
         if (sel res_members.err) { ret abandon(p, base, JsonError.alloc{res_members.err}); }
         raw_copy(res_members.ok::ptr, (?p.stack[base])::ptr, n * $size_of(Member));
         v.data.members = Members{at: res_members.ok, count: n, cap: n};
     }
     or (n > 0) {
-        val res_items: res[*Value, allocator.Error] = allocator.allocate[Value](p.alloc, n);
+        val res_items: res[*Value, allocator.Error] = allocator.allocate[Value](p.tree, n);
         if (sel res_items.err) { ret abandon(p, base, JsonError.alloc{res_items.err}); }
         val items: *Value = res_items.ok;
         var i:     usize  = 0;
@@ -187,8 +193,6 @@ fun parse_container(p: *Parser, depth: usize, at: usize, kind: Kind) err[JsonErr
         val slot:       usize          = p.top - 1;
         val err_member: err[JsonError] = parse_value(p, depth, slot);
         if (sel err_member.err) {
-            # the member released whatever it acquired, so only its siblings remain
-            p.top = slot;
             ret abandon(p, base, err_member.err);
         }
         p.stack[slot].key     = key;
@@ -218,6 +222,8 @@ $if (capability.HOSTED) {
     use json.value.NUMBER;
     #[testing]
     use json.value.STRING;
+    #[testing]
+    use json.value.document_root;
     #[testing]
     use json.value.make_float;
     #[testing]
@@ -255,7 +261,7 @@ $if (capability.HOSTED) {
 
     # parse a nul-terminated document
     #[testing]
-    pub fun parse_text(src: *u8, a: *allocator.Allocator) res[Value, JsonError] {
+    pub fun parse_text(src: *u8, a: *allocator.Allocator) res[Document, JsonError] {
         var n: usize = 0;
         for (src[n] != 0) { n = n + 1; }
         ret parse(src, n, a);
@@ -264,27 +270,33 @@ $if (capability.HOSTED) {
     # whether src parses to a value of `kind` holding `count` children
     #[testing]
     fun parses_to(src: *u8, a: *allocator.Allocator, kind: Kind, count: usize) bool {
-        val res_parse_text: res[Value, JsonError] = parse_text(src, a);
+        val res_parse_text: res[Document, JsonError] = parse_text(src, a);
         if (sel res_parse_text.err) { ret false; }
-        val v: Value = res_parse_text.ok;
+        var doc: Document = res_parse_text.ok;
+        fin { dnit(?doc); }
+        val v: Value = doc.root;
         ret v.kind == kind && value_count(?v) == count;
     }
 
     # whether src parses to an integer number equal to want
     #[testing]
     fun parses_to_int(src: *u8, a: *allocator.Allocator, want: i64) bool {
-        val res_parse_text: res[Value, JsonError] = parse_text(src, a);
+        val res_parse_text: res[Document, JsonError] = parse_text(src, a);
         if (sel res_parse_text.err) { ret false; }
-        val v: Value = res_parse_text.ok;
+        var doc: Document = res_parse_text.ok;
+        fin { dnit(?doc); }
+        val v: Value = doc.root;
         ret v.kind == NUMBER && !value_is_float(?v) && value_number(?v) == want;
     }
 
     # whether src parses to a float number within 0.001 of want
     #[testing]
     fun parses_to_float(src: *u8, a: *allocator.Allocator, want: f64) bool {
-        val res_parse_text: res[Value, JsonError] = parse_text(src, a);
+        val res_parse_text: res[Document, JsonError] = parse_text(src, a);
         if (sel res_parse_text.err) { ret false; }
-        val v: Value = res_parse_text.ok;
+        var doc: Document = res_parse_text.ok;
+        fin { dnit(?doc); }
+        val v: Value = doc.root;
         if (v.kind != NUMBER || !value_is_float(?v)) { ret false; }
         val f: f64 = value_float(?v);
         ret f > want - 0.001 && f < want + 0.001;
@@ -299,26 +311,26 @@ $if (capability.HOSTED) {
         if (!parses_to("{}", ?a, OBJECT, 0))               { ret 3; }
         if (!parses_to("  { \"a\" : 1 } ", ?a, OBJECT, 1)) { ret 4; }
 
-        val res_parse_text: res[Value, JsonError] = parse_text("true", ?a);
+        val res_parse_text: res[Document, JsonError] = parse_text("true", ?a);
         if (sel res_parse_text.err) { ret 5; }
-        val tv: Value = res_parse_text.ok;
+        val tv: Value = res_parse_text.ok.root;
         if (tv.kind != BOOL || !value_bool(?tv)) { ret 6; }
-        val res_parse_text_false: res[Value, JsonError] = parse_text("false", ?a);
+        val res_parse_text_false: res[Document, JsonError] = parse_text("false", ?a);
         if (sel res_parse_text_false.err) { ret 7; }
-        val fv: Value = res_parse_text_false.ok;
+        val fv: Value = res_parse_text_false.ok.root;
         if (fv.kind != BOOL || value_bool(?fv)) { ret 8; }
 
-        val res_value: res[Value, JsonError] = parse_text("\"hello\"", ?a);
+        val res_value: res[Document, JsonError] = parse_text("\"hello\"", ?a);
         if (sel res_value.err) { ret 9; }
-        val sv: Value = res_value.ok;
+        val sv: Value = res_value.ok.root;
         var sn: usize = 0;
         val sp: *u8   = value_string(?sv, ?sn);
         if (sv.kind != STRING || sn != 5) { ret 10; }
         if (sp[0] != 'h' || sp[4] != 'o') { ret 11; }
 
-        val res_parse_text_value: res[Value, JsonError] = parse_text("{\"x\":[1,2],\"y\":3}", ?a);
+        val res_parse_text_value: res[Document, JsonError] = parse_text("{\"x\":[1,2],\"y\":3}", ?a);
         if (sel res_parse_text_value.err) { ret 12; }
-        val ov: Value = res_parse_text_value.ok;
+        val ov: Value = res_parse_text_value.ok.root;
         if (ov.kind != OBJECT || value_count(?ov) != 2) { ret 13; }
         val arr: *Value = ?ov.data.members.at[0].v;
         if (arr.kind != ARRAY || value_count(arr) != 2)                                           { ret 14; }
@@ -340,18 +352,18 @@ $if (capability.HOSTED) {
         if (!parses_to_float("6.022E2", ?a, 602.2)) { ret 6; }
         if (!parses_to_float("5e-2", ?a, 0.05))     { ret 7; }
 
-        val res_parse_text: res[Value, JsonError] = parse_text("[1,2.5,3]", ?a);
+        val res_parse_text: res[Document, JsonError] = parse_text("[1,2.5,3]", ?a);
         if (sel res_parse_text.err) { ret 8; }
-        val mv: Value = res_parse_text.ok;
+        val mv: Value = res_parse_text.ok.root;
         if (value_is_float(?mv.data.items.at[0]) || !value_is_float(?mv.data.items.at[1])) { ret 9; }
         if (value_is_float(?mv.data.items.at[2]))                                          { ret 10; }
         if (value_float(?mv.data.items.at[2]) != 3.0)                                      { ret 11; }
 
-        val res_empty_frac: res[Value, JsonError] = parse_text("1.", ?a);
+        val res_empty_frac: res[Document, JsonError] = parse_text("1.", ?a);
         if (!sel res_empty_frac.err) { ret 12; }
-        val res_empty_exp: res[Value, JsonError] = parse_text("1e", ?a);
+        val res_empty_exp: res[Document, JsonError] = parse_text("1e", ?a);
         if (!sel res_empty_exp.err) { ret 13; }
-        val res_frac_empty_exp: res[Value, JsonError] = parse_text("1.5e", ?a);
+        val res_frac_empty_exp: res[Document, JsonError] = parse_text("1.5e", ?a);
         if (!sel res_frac_empty_exp.err) { ret 14; }
         ret 0;
     }
@@ -362,31 +374,32 @@ $if (capability.HOSTED) {
     test json__value_lookup {
         var a: allocator.Allocator;
         page.make(?a);
-        val res_parse: res[Value, JsonError] = parse_text("{\"bb\":1,\"b\":2,\"bbb\":3,\"a\":[1,2]}", ?a);
+        val res_parse: res[Document, JsonError] = parse_text("{\"bb\":1,\"b\":2,\"bbb\":3,\"a\":[1,2]}", ?a);
         if (sel res_parse.err) { ret 1; }
-        var v: Value = res_parse.ok;
-        fin { dnit(?a, ?v); }
+        var doc: Document = res_parse.ok;
+        fin { dnit(?doc); }
+        val v: *Value = document_root(?doc);
 
-        val opt_short: opt[*Value] = value_find(?v, "b", 1);
+        val opt_short: opt[*Value] = value_find(v, "b", 1);
         if (sel opt_short.none)                { ret 2; }
         if (value_number(opt_short.some) != 2) { ret 3; }
-        val opt_long: opt[*Value] = value_find(?v, "bbb", 3);
+        val opt_long: opt[*Value] = value_find(v, "bbb", 3);
         if (sel opt_long.none)                { ret 4; }
         if (value_number(opt_long.some) != 3) { ret 5; }
-        val opt_missing: opt[*Value] = value_find(?v, "z", 1);
+        val opt_missing: opt[*Value] = value_find(v, "z", 1);
         if (sel opt_missing.some) { ret 6; }
 
-        val opt_arr: opt[*Value] = value_get(?v, 3);
+        val opt_arr: opt[*Value] = value_get(v, 3);
         if (sel opt_arr.none)              { ret 7; }
         if (!value_is_array(opt_arr.some)) { ret 8; }
-        val opt_past: opt[*Value] = value_get(?v, 4);
+        val opt_past: opt[*Value] = value_get(v, 4);
         if (sel opt_past.some) { ret 9; }
 
-        val opt_key: opt[str] = value_key(?v, 1);
-        if (sel opt_key.none)                                    { ret 10; }
-        if (opt_key.some[0] != 'b' || value_key_len(?v, 1) != 1) { ret 11; }
-        val opt_no_key: opt[str] = value_key(?v, 4);
-        if (sel opt_no_key.some || value_key_len(?v, 4) != 0) { ret 12; }
+        val opt_key: opt[str] = value_key(v, 1);
+        if (sel opt_key.none)                                   { ret 10; }
+        if (opt_key.some[0] != 'b' || value_key_len(v, 1) != 1) { ret 11; }
+        val opt_no_key: opt[str] = value_key(v, 4);
+        if (sel opt_no_key.some || value_key_len(v, 4) != 0) { ret 12; }
         val opt_array_key: opt[str] = value_key(opt_arr.some, 0);
         if (sel opt_array_key.some) { ret 13; }
         val opt_array_find: opt[*Value] = value_find(opt_arr.some, "a", 1);
@@ -413,7 +426,7 @@ $if (capability.HOSTED) {
     }
 
     # a parse followed by dnit leaves the allocator exactly where it started, and
-    # a second dnit of the released tree is a no-op
+    # a second dnit of the released document is a no-op
     test json__parse_then_dnit_returns_every_byte {
         var tracker:  testing.Testing;
         val err_made: err[allocator.Error] = testing.init(?tracker);
@@ -424,17 +437,17 @@ $if (capability.HOSTED) {
         val src: str   = growth_doc();
         var n:   usize = 0;
         for (src[n] != 0) { n = n + 1; }
-        val res_parse: res[Value, JsonError] = parse(src::*u8, n, a);
+        val res_parse: res[Document, JsonError] = parse(src::*u8, n, a);
         if (sel res_parse.err) { ret 2; }
-        var v: Value = res_parse.ok;
-        if (value_count(?v) != 5)              { ret 3; }
-        if (testing.live_count(?tracker) == 0) { ret 4; }
+        var doc: Document = res_parse.ok;
+        if (value_count(document_root(?doc)) != 5) { ret 3; }
+        if (testing.live_count(?tracker) == 0)     { ret 4; }
 
-        val err_released: err[allocator.Error] = dnit(a, ?v);
-        if (sel err_released.err)                                                             { ret 5; }
-        if (testing.live_count(?tracker) != 0)                                                { ret 6; }
-        if (v.data.members.count != 0 || v.data.members.cap != 0 || v.data.members.at != nil) { ret 7; }
-        val err_again: err[allocator.Error] = dnit(a, ?v);
+        val err_released: err[allocator.Error] = dnit(?doc);
+        if (sel err_released.err)              { ret 5; }
+        if (testing.live_count(?tracker) != 0) { ret 6; }
+        if (doc.root.kind != NULL)             { ret 7; }
+        val err_again: err[allocator.Error] = dnit(?doc);
         if (sel err_again.err)                 { ret 8; }
         if (testing.live_count(?tracker) != 0) { ret 9; }
         ret 0;
@@ -452,15 +465,15 @@ $if (capability.HOSTED) {
         val src: str   = "{\"a\":[1,2,3,4,5,{\"k\":1,\"j\":2}],\"b\":x}";
         var n:   usize = 0;
         for (src[n] != 0) { n = n + 1; }
-        val res_parse: res[Value, JsonError] = parse(src::*u8, n, a);
+        val res_parse: res[Document, JsonError] = parse(src::*u8, n, a);
         if (!sel res_parse.err)                { ret 2; }
         if (!sel res_parse.err.syntax)         { ret 3; }
         if (res_parse.err.syntax != 35)        { ret 4; }
         if (testing.live_count(?tracker) != 0) { ret 5; }
 
         # trailing content after a complete value releases the value
-        val src2:              str                   = "[1,2] x";
-        val res_second_parsed: res[Value, JsonError] = parse(src2::*u8, 7, a);
+        val src2:              str                      = "[1,2] x";
+        val res_second_parsed: res[Document, JsonError] = parse(src2::*u8, 7, a);
         if (!sel res_second_parsed.err)        { ret 6; }
         if (!sel res_second_parsed.err.syntax) { ret 7; }
         if (res_second_parsed.err.syntax != 6) { ret 8; }
@@ -483,8 +496,8 @@ $if (capability.HOSTED) {
             testing.fail_at_ordinal(?tracker, ordinal);
             val a: *allocator.Allocator = testing.allocator_of(?tracker);
 
-            val res_parse: res[Value, JsonError] = parse(src::*u8, n, a);
-            var accepted:  bool                  = false;
+            val res_parse: res[Document, JsonError] = parse(src::*u8, n, a);
+            var accepted:  bool                     = false;
             if (sel res_parse.err) {
                 if (!sel res_parse.err.alloc) {
                     testing.dnit(?tracker);
@@ -496,9 +509,9 @@ $if (capability.HOSTED) {
                 }
             }
             if (sel res_parse.ok) {
-                var v: Value = res_parse.ok;
+                var doc: Document = res_parse.ok;
                 accepted = true;
-                dnit(a, ?v);
+                dnit(?doc);
             }
             val leaked:   bool  = testing.live_count(?tracker) != 0 || testing.double_free_count(?tracker) != 0;
             val attempts: usize = testing.attempt_count(?tracker);
@@ -542,15 +555,15 @@ $if (capability.HOSTED) {
         val a: *allocator.Allocator = testing.allocator_of(?tracker);
 
         var buf:      [512]u8;
-        val ok_len:   usize                 = nest_doc(?buf[0], MAX_DEPTH);
-        val res_fine: res[Value, JsonError] = parse(?buf[0], ok_len, a);
+        val ok_len:   usize                    = nest_doc(?buf[0], MAX_DEPTH);
+        val res_fine: res[Document, JsonError] = parse(?buf[0], ok_len, a);
         if (sel res_fine.err) { ret 2; }
-        var v: Value = res_fine.ok;
-        dnit(a, ?v);
+        var doc: Document = res_fine.ok;
+        dnit(?doc);
         if (testing.live_count(?tracker) != 0) { ret 3; }
 
-        val deep_len: usize                 = nest_doc(?buf[0], MAX_DEPTH + 1);
-        val res_deep: res[Value, JsonError] = parse(?buf[0], deep_len, a);
+        val deep_len: usize                    = nest_doc(?buf[0], MAX_DEPTH + 1);
+        val res_deep: res[Document, JsonError] = parse(?buf[0], deep_len, a);
         if (!sel res_deep.err)                 { ret 4; }
         if (!sel res_deep.err.depth)           { ret 5; }
         if (res_deep.err.depth != MAX_DEPTH)   { ret 6; }
@@ -563,22 +576,22 @@ $if (capability.HOSTED) {
         var a: allocator.Allocator;
         page.make(?a);
 
-        val res_cut: res[Value, JsonError] = parse("[1,2", 4, ?a);
+        val res_cut: res[Document, JsonError] = parse("[1,2", 4, ?a);
         if (!sel res_cut.err)        { ret 1; }
         if (!sel res_cut.err.syntax) { ret 1; }
         if (res_cut.err.syntax != 4) { ret 1; }
 
-        val res_lit: res[Value, JsonError] = parse("trux", 4, ?a);
+        val res_lit: res[Document, JsonError] = parse("trux", 4, ?a);
         if (!sel res_lit.err)        { ret 2; }
         if (!sel res_lit.err.syntax) { ret 2; }
         if (res_lit.err.syntax != 0) { ret 2; }
 
-        val res_colon: res[Value, JsonError] = parse("{\"a\" 1}", 7, ?a);
+        val res_colon: res[Document, JsonError] = parse("{\"a\" 1}", 7, ?a);
         if (!sel res_colon.err)        { ret 3; }
         if (!sel res_colon.err.syntax) { ret 3; }
         if (res_colon.err.syntax != 5) { ret 3; }
 
-        val res_empty: res[Value, JsonError] = parse("  ", 2, ?a);
+        val res_empty: res[Document, JsonError] = parse("  ", 2, ?a);
         if (!sel res_empty.err)        { ret 4; }
         if (!sel res_empty.err.syntax) { ret 4; }
         if (res_empty.err.syntax != 2) { ret 4; }
@@ -613,11 +626,11 @@ $if (capability.HOSTED) {
             val src: str   = FLOATS[k];
             var n:   usize = 0;
             for (src[n] != 0) { n = n + 1; }
-            val want: res[f64, ParseError]  = parse_f64_len(src, n);
-            val got:  res[Value, JsonError] = parse(src::*u8, n, ?a);
+            val want: res[f64, ParseError]     = parse_f64_len(src, n);
+            val got:  res[Document, JsonError] = parse(src::*u8, n, ?a);
             if (sel want.err) { ret 1; }
             if (sel got.err)  { ret 2; }
-            val v: Value = got.ok;
+            val v: Value = got.ok.root;
             if (!value_is_float(?v))                  { ret 3; }
             if (value_float(?v):~u64 != want.ok:~u64) { ret (10 + k)::i32; }
             k = k + 1;

@@ -289,6 +289,8 @@ $if (capability.HOSTED) {
     #[testing]
     use json.parse.parse;
     #[testing]
+    use json.value.Document;
+    #[testing]
     use json.value.NUMBER;
     #[testing]
     use json.value.Value;
@@ -298,6 +300,8 @@ $if (capability.HOSTED) {
     use json.value.array_init;
     #[testing]
     use json.value.dnit;
+    #[testing]
+    use json.value.document_init;
     #[testing]
     use json.value.make_number;
     #[testing]
@@ -458,9 +462,11 @@ $if (capability.HOSTED) {
 
         var a: allocator.Allocator;
         page.make(?a);
-        val res_parse: res[Value, JsonError] = parse(sink.buf, sink.len, ?a);
+        val res_parse: res[Document, JsonError] = parse(sink.buf, sink.len, ?a);
         if (sel res_parse.err) { ret false; }
-        val pv: Value = res_parse.ok;
+        var doc: Document = res_parse.ok;
+        fin { dnit(?doc); }
+        val pv: Value = doc.root;
         if (pv.kind != NUMBER) { ret false; }
         var got: f64 = 0.0;
         if (value_is_float(?pv)) { got = value_float(?pv); }
@@ -533,11 +539,14 @@ $if (capability.HOSTED) {
         s.cap = 3;
         var a: allocator.Allocator;
         page.make(?a);
-        var arr: Value = array_init();
-        fin { dnit(?a, ?arr); }
-        val err_first_item: err[allocator.Error] = array_append(?a, ?arr, make_number(12));
+        var doc:      Document;
+        val err_init: err[allocator.Error] = document_init(?doc, ?a);
+        if (sel err_init.err) { ret 13; }
+        fin { dnit(?doc); }
+        var arr:            Value                = array_init();
+        val err_first_item: err[allocator.Error] = array_append(?doc, ?arr, make_number(12));
         if (sel err_first_item.err) { ret 11; }
-        val err_second_item: err[allocator.Error] = array_append(?a, ?arr, make_number(34));
+        val err_second_item: err[allocator.Error] = array_append(?doc, ?arr, make_number(34));
         if (sel err_second_item.err) { ret 12; }
         val err_tree: err[WriteError] = write_value(?w, ?arr);
         if (!sel err_tree.err)                               { ret 8; }

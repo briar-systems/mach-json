@@ -5,11 +5,13 @@
 #
 # this module hosts two emission surfaces over one escape core:
 #
-#   - the tree emitter (parse/emit/write_value): parses JSON text into a tree
-#     of Value nodes and emits a Value back to JSON text. strings are zero-copy
-#     pointers into the original input buffer (escape sequences are not
-#     unescaped: str_val holds the raw on-wire bytes); the caller must keep the
-#     input alive while values are in use, and releases the tree with dnit.
+#   - the tree emitter (parse/emit/write_value): parses JSON text into a
+#     Document, a tree of Value nodes in an arena the document owns, and emits
+#     a Value back to JSON text. strings are zero-copy pointers into the
+#     original input buffer (escape sequences are not unescaped: str_val holds
+#     the raw on-wire bytes); the caller must keep the input alive while the
+#     document is in use. a value belongs to its document, and the document's
+#     dnit releases the whole tree at once.
 #   - the streaming NDJSON emitter (Object/Array/field_*/write_json_string):
 #     writes JSON objects one-per-line through a caller-owned writer, for
 #     machine-consumed output streams. objects nest: a member value or an array
@@ -57,6 +59,9 @@ fwd json.value.ARRAY;
 fwd json.value.OBJECT;
 fwd json.parse.MAX_DEPTH;
 fwd json.value.Value;
+fwd json.value.Document;
+fwd json.value.document_init;
+fwd json.value.document_root;
 fwd json.value.make_null;
 fwd json.value.make_bool;
 fwd json.value.make_number;

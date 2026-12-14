@@ -1,6 +1,7 @@
 # the parsed value tree and the accessors over it
 
 use std.allocator;
+use std.allocator.arena;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -67,9 +68,9 @@ pub uni Payload {
 # a JSON value, parsed or built
 #
 # the fields are the library's layout, not its interface, and may change in
-# any release: read a value through the value_* accessors, build one with the
-# make_* constructors and the append and set functions, and release it with
-# dnit.
+# any release: read a value through the value_* accessors and build one with
+# the make_* constructors and the append and set functions. a value belongs to
+# a Document, which releases it.
 #
 # a parsed string's text is the RAW on-wire bytes between the quotes, escapes
 # intact and pointing into the input (use value_string_decode for logical
@@ -96,82 +97,78 @@ pub rec Member {
     key_len: usize;
 }
 
-# whether a value owns container storage dnit must walk
-#[inline("always")]
-fun is_container(v: *Value) bool {
-    ret v.kind == ARRAY || v.kind == OBJECT;
-}
-
-# keep the first refusal of a release that goes on past it
-#[inline("always")]
-fun note(failed: *bool, cause: *allocator.Error, e: err[allocator.Error]) {
-    if (sel e.err) {
-        if (!@failed) {
-            @failed = true;
-            @cause  = e.err;
-        }
-    }
-}
-
-# release the container storage under a value, leaving the value empty
+# a JSON document: a root value and the arena every container under it lives in
 #
-# walks arrays and objects to any depth and returns every element and member
-# block to the allocator the tree was parsed with. scalars and strings own
-# nothing (a string points into the caller's input). every block is released
-# even when one refusal is reported; the first refusal is the outcome. a
-# released value is empty, so a second dnit is a no-op.
+# a document owns its tree. every array and object storage block a document's
+# values hold comes from its arena, so the whole tree is released at once by
+# dnit, and a value belongs to the document whose arena holds its storage: it
+# cannot outlive that document or be released alone. scalars and strings hold
+# no storage of their own (a string borrows its bytes). the fields are the
+# library's layout and may change in any release: reach the root through
+# document_root. a document may be moved, as out of parse's result, but two
+# live copies would share one arena, so only one may be used and released.
 # ---
-# alloc: the allocator the tree was parsed with
-# v:     the value whose storage to release
-# ret:   ok, or the first refusal the allocator reported
-pub fun dnit(alloc: *allocator.Allocator, v: *Value) err[allocator.Error] {
-    var failed: bool = false;
-    var cause:  allocator.Error;
+# arena: the document's container storage, drawn from the allocator it was
+#        made with
+# root:  the document's top value
+pub rec Document {
+    arena: arena.Arena;
+    root:  Value;
+}
 
-    if (v.kind == ARRAY) {
-        val items: Items = v.data.items;
-        var i:     usize = 0;
-        for (i < items.count) {
-            val child: *Value = ?items.at[i];
-            if (is_container(child)) { note(?failed, ?cause, dnit(alloc, child)); }
-            i = i + 1;
-        }
-        if (items.cap > 0) { note(?failed, ?cause, allocator.deallocate[Value](alloc, items.at, items.cap)); }
-        v.data.items = Items{};
-    }
-    or (v.kind == OBJECT) {
-        val members: Members = v.data.members;
-        var i:       usize   = 0;
-        for (i < members.count) {
-            val child: *Value = ?members.at[i].v;
-            if (is_container(child)) { note(?failed, ?cause, dnit(alloc, child)); }
-            i = i + 1;
-        }
-        if (members.cap > 0) { note(?failed, ?cause, allocator.deallocate[Member](alloc, members.at, members.cap)); }
-        v.data.members = Members{};
-    }
-
-    if (failed) { ret err[allocator.Error].err{cause}; }
+# make an empty document whose root is null
+#
+# nothing is acquired until a container under it first needs storage, so an
+# empty or scalar document holds no memory.
+# ---
+# doc:   the document to initialize
+# alloc: the allocator the document's arena draws its chunks from, which must
+#        outlive the document
+# ret:   ok, or `invalid` for a nil document or allocator
+pub fun document_init(doc: *Document, alloc: *allocator.Allocator) err[allocator.Error] {
+    if (doc == nil) { ret err[allocator.Error].err{allocator.Error.invalid{}}; }
+    val err_arena: err[allocator.Error] = arena.init(?doc.arena, alloc, 0);
+    if (sel err_arena.err) { ret err_arena; }
+    doc.root = Value{kind: NULL};
     ret err[allocator.Error].ok{};
+}
+
+# the document's root value, which a builder may assign
+pub fun document_root(doc: *Document) *Value {
+    ret ?doc.root;
+}
+
+# release a document's whole tree in one step, leaving its root null
+#
+# every value of the document expires with it. a released document holds
+# nothing, so a second dnit is a no-op.
+# ---
+# doc: the document to release
+# ret: ok, or the first refusal the allocator reported while taking its chunks
+#      back
+pub fun dnit(doc: *Document) err[allocator.Error] {
+    doc.root = Value{kind: NULL};
+    ret arena.dnit(?doc.arena);
 }
 
 # grow a container's storage to hold cap members
 #
-# the storage moves through the allocator's reallocate, so it can grow in
-# place. a refusal leaves the value exactly as it was. a container already
-# holding cap or more is left alone.
+# the storage comes from the document's arena and grows in place when it is
+# the arena's newest block. a refusal leaves the value exactly as it was. a
+# container already holding cap or more is left alone.
 # ---
-# alloc: the allocator the container's storage comes from
-# v:     an array or object
-# cap:   the members the storage must hold
-# ret:   ok, or the allocator's refusal
-pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocator.Error] {
+# doc: the document the container belongs to
+# v:   an array or object
+# cap: the members the storage must hold
+# ret: ok, or the allocator's refusal
+pub fun reserve(doc: *Document, v: *Value, cap: usize) err[allocator.Error] {
+    var alloc:     allocator.Allocator;
+    val err_alloc: err[allocator.Error] = arena.allocator(?alloc, ?doc.arena);
+    if (sel err_alloc.err) { ret err_alloc; }
     if (v.kind == ARRAY) {
         val old: usize = v.data.items.cap;
         if (cap <= old) { ret err[allocator.Error].ok{}; }
-        var moved: res[*Value, allocator.Error];
-        if (old == 0)      { moved = allocator.allocate[Value](alloc, cap); }
-        or                 { moved = allocator.reallocate[Value](alloc, v.data.items.at, old, cap); }
+        val moved: res[*Value, allocator.Error] = allocator.reallocate[Value](?alloc, v.data.items.at, old, cap);
         if (sel moved.err) { ret err[allocator.Error].err{moved.err}; }
         v.data.items.at  = moved.ok;
         v.data.items.cap = cap;
@@ -180,9 +177,7 @@ pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocato
     if (v.kind != OBJECT) { ret err[allocator.Error].ok{}; }
     val old: usize = v.data.members.cap;
     if (cap <= old) { ret err[allocator.Error].ok{}; }
-    var moved: res[*Member, allocator.Error];
-    if (old == 0)      { moved = allocator.allocate[Member](alloc, cap); }
-    or                 { moved = allocator.reallocate[Member](alloc, v.data.members.at, old, cap); }
+    val moved: res[*Member, allocator.Error] = allocator.reallocate[Member](?alloc, v.data.members.at, old, cap);
     if (sel moved.err) { ret err[allocator.Error].err{moved.err}; }
     v.data.members.at  = moved.ok;
     v.data.members.cap = cap;
@@ -191,26 +186,25 @@ pub fun reserve(alloc: *allocator.Allocator, v: *Value, cap: usize) err[allocato
 
 # room for one more member, doubling the storage when it is full
 #[inline("always")]
-fun reserve_one(alloc: *allocator.Allocator, v: *Value, count: usize, cap: usize) err[allocator.Error] {
+fun reserve_one(doc: *Document, v: *Value, count: usize, cap: usize) err[allocator.Error] {
     if (count < cap) { ret err[allocator.Error].ok{}; }
     var grown: usize = cap * 2;
     if (cap == 0)    { grown = 4; }
     or (grown < cap) { ret err[allocator.Error].err{allocator.Error.overflow{}}; }
-    ret reserve(alloc, v, grown);
+    ret reserve(doc, v, grown);
 }
 
 # append an element to an array
 #
-# the array takes ownership of child, which dnit then releases with the array.
-# a refusal leaves both the array and child as they were, child still the
-# caller's to release.
+# the array's storage comes from doc, so the array and child belong to doc
+# from here on. a refusal leaves the array as it was.
 # ---
-# alloc: the allocator the array's storage comes from
+# doc:   the document the array belongs to
 # v:     an array, from array_init or parse
 # child: the element
 # ret:   ok, or the allocator's refusal
-pub fun array_append(alloc: *allocator.Allocator, v: *Value, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(alloc, v, v.data.items.count, v.data.items.cap);
+pub fun array_append(doc: *Document, v: *Value, child: Value) err[allocator.Error] {
+    val err_room: err[allocator.Error] = reserve_one(doc, v, v.data.items.count, v.data.items.cap);
     if (sel err_room.err) { ret err_room; }
     v.data.items.at[v.data.items.count] = child;
     v.data.items.count                  = v.data.items.count + 1;
@@ -219,17 +213,17 @@ pub fun array_append(alloc: *allocator.Allocator, v: *Value, child: Value) err[a
 
 # append a member to an object, after any member with the same key
 #
-# the object takes ownership of child, as array_append, and borrows the key's
-# bytes, which must outlive it. a refusal leaves both as they were.
+# ownership is as array_append. the object borrows the key's bytes, which must
+# outlive the document. a refusal leaves the object as it was.
 # ---
-# alloc:   the allocator the object's storage comes from
+# doc:     the document the object belongs to
 # v:       an object, from object_init or parse
 # key:     the member's key bytes, not null-terminated
 # key_len: the key's byte length
 # child:   the member's value
 # ret:     ok, or the allocator's refusal
-pub fun object_append(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(alloc, v, v.data.members.count, v.data.members.cap);
+pub fun object_append(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
+    val err_room: err[allocator.Error] = reserve_one(doc, v, v.data.members.count, v.data.members.cap);
     if (sel err_room.err) { ret err_room; }
     v.data.members.at[v.data.members.count] = Member{v: child, key: key, key_len: key_len};
     v.data.members.count                    = v.data.members.count + 1;
@@ -238,23 +232,21 @@ pub fun object_append(alloc: *allocator.Allocator, v: *Value, key: str, key_len:
 
 # set an object's member under key, replacing the first member with that key
 #
-# a replaced value is released with dnit and its slot keeps its position;
-# otherwise the member is appended. ownership is as object_append.
+# a replaced value's slot keeps its position, and any storage under the old
+# value stays in the document until dnit. otherwise the member is appended.
+# ownership is as object_append.
 # ---
-# alloc:   the allocator the object's storage comes from
+# doc:     the document the object belongs to
 # v:       an object, from object_init or parse
 # key:     the member's key bytes, not null-terminated
 # key_len: the key's byte length
 # child:   the member's value
-# ret:     ok, or the allocator's refusal, from releasing the replaced value or
-#          from growing; child is the object's once a replacement is reached
-pub fun object_set(alloc: *allocator.Allocator, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
+# ret:     ok, or the allocator's refusal from growing
+pub fun object_set(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
     val index: opt[usize] = find_index(v, key, key_len);
-    if (sel index.none) { ret object_append(alloc, v, key, key_len, child); }
-    val slot:    *Value               = ?v.data.members.at[index.some].v;
-    val err_old: err[allocator.Error] = dnit(alloc, slot);
-    @slot = child;
-    ret err_old;
+    if (sel index.none) { ret object_append(doc, v, key, key_len, child); }
+    v.data.members.at[index.some].v = child;
+    ret err[allocator.Error].ok{};
 }
 
 fun span_equals(a: str, alen: usize, b: str, blen: usize) bool {
@@ -366,7 +358,7 @@ pub fun value_count(v: *Value) usize {
 
 # get an array element or object value by index
 #
-# the pointer borrows the tree and expires with dnit.
+# the pointer borrows the tree and expires with its document.
 # ---
 # index: zero-based index
 # ret:   the child Value, or none past the last child or when v is a scalar
@@ -400,7 +392,7 @@ pub fun value_key_len(v: *Value, index: usize) usize {
 # find the first object member under a key (linear search)
 #
 # keys are compared as bytes, so a key holding NUL is found like any other.
-# the pointer borrows the tree and expires with dnit.
+# the pointer borrows the tree and expires with its document.
 # ---
 # key:     the key bytes, not null-terminated
 # key_len: the key's byte length
