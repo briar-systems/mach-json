@@ -19,7 +19,6 @@ use json.value.dnit;
 use json.value.document_init;
 use json.value.tag_of;
 use std.allocator;
-use std.memory.raw_copy;
 use std.system.capability;
 use std.types.error.err;
 use std.types.result.res;
@@ -152,7 +151,12 @@ fun close(p: *Parser, base: usize, at: usize, kind: Kind) err[JsonError] {
         val block: *usize = got.ok::*usize;
         block[0] = count;
         val items: *Value = (block::usize + 8)::*Value;
-        raw_copy(items::ptr, (?p.stack[base])::ptr, n * $size_of(Value));
+        val from:  *Value = ?p.stack[base];
+        var i:     usize  = 0;
+        for (i < n) {
+            items[i] = from[i];
+            i        = i + 1;
+        }
         v.data.items = items;
     }
     p.top       = base;
