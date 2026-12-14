@@ -270,6 +270,7 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
 val SIGN: u64 = 0x8000000000000000;
 
 # read a string token, its raw bytes between the quotes left in the input
+#[inline("always")]
 pub fun parse_string(p: *Parser, out: *Value) err[JsonError] {
     val src:   *u8   = p.src;
     val len:   usize = p.len;

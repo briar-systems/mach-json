@@ -111,6 +111,7 @@ fun push(p: *Parser, n: usize) err[JsonError] {
     ret grow(p, n);
 }
 
+#[inline("never")]
 fun grow(p: *Parser, n: usize) err[JsonError] {
     var moved: res[*Value, allocator.Error];
     var cap:   usize = p.cap * 2;
