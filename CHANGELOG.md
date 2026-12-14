@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Changed
+
+- **Breaking:** a document owns its tree in one arena drawn from the caller's allocator, and a value belongs to its document. `parse` returns a `value.Document`, made by `document_init` and read through `document_root`. `dnit` takes the document and frees the whole tree in one release, with no per-node walk. `array_append`, `object_append`, `object_set` and `reserve` take the document a container belongs to, in place of an allocator. `object_set` no longer frees the value it replaces: its memory stays until the document is freed. A value can't outlive its document or be freed alone. On LangArena, Json::ParseDom and ParseMapping take 18% fewer instructions, and Generate 15% fewer (#45, in part).
+
 ## [0.2.2] - 2026-12-13
 
 ### Changed
