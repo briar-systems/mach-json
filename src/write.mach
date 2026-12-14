@@ -498,15 +498,23 @@ $if (capability.HOSTED) {
             testing.fail_at_ordinal(?tracker, ordinal);
             val a: *allocator.Allocator = testing.allocator_of(?tracker);
 
+            # 200 members need a block past the chunk the pool prefers, so the
+            # pool asks for exactly that and its refusal is reported
             var doc: Document;
             document_init(?doc, a);
             var o:     Value                = object_init();
-            val built: err[allocator.Error] = build_doc(?doc, ?o);
+            val room:  err[allocator.Error] = reserve(?doc, ?o, 200);
+            var built: err[allocator.Error] = room;
+            if (!sel room.err) { built = build_doc(?doc, ?o); }
             dnit(?doc);
             val leaked: bool = testing.live_count(?tracker) != 0 || testing.double_free_count(?tracker) != 0;
             testing.dnit(?tracker);
-            if (leaked)       { ret 2; }
-            if (sel built.ok) { ret 0; }
+            if (leaked) { ret 2; }
+            if (sel built.ok) {
+                if (ordinal == 1) { ret 4; }
+                ret 0;
+            }
+            if (!sel built.err.exhausted) { ret 5; }
             ordinal = ordinal + 1;
         }
         ret 3;
