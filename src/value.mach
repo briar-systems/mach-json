@@ -200,11 +200,15 @@ pub fun reserve(doc: *Document, v: *Value, cap: usize) err[allocator.Error] {
 }
 
 # double a full container's storage, from four members when it has none
-fun grow_full(doc: *Document, v: *Value) err[allocator.Error] {
-    val cap:   usize = cap_of(v.data.items::ptr);
-    var grown: usize = cap * 2;
-    if (cap == 0) { grown = 4; }
-    ret reserve(doc, v, grown);
+# ---
+# size: the bytes of one of the container's members
+fun grow_full(doc: *Document, v: *Value, size: usize) err[allocator.Error] {
+    val cap: usize = cap_of(v.data.items::ptr);
+    if (cap != 0) { ret reserve(doc, v, cap * 2); }
+    val got: res[ptr, allocator.Error] = take_block(doc, size, 4);
+    if (sel got.err) { ret err[allocator.Error].err{got.err}; }
+    v.data.items = got.ok::*Value;
+    ret err[allocator.Error].ok{};
 }
 
 # append an element to an array
@@ -228,7 +232,7 @@ pub fun array_append(doc: *Document, v: *Value, child: Value) err[allocator.Erro
 
 # array_append once the array is full, apart so the room's path saves nothing
 fun array_append_grown(doc: *Document, v: *Value, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = grow_full(doc, v);
+    val err_room: err[allocator.Error] = grow_full(doc, v, $size_of(Value));
     if (sel err_room.err) { ret err_room; }
     val count: usize = len_of(v);
     v.data.items[count] = child;
@@ -259,7 +263,7 @@ pub fun object_append(doc: *Document, v: *Value, key: str, key_len: usize, child
 
 # object_append once the object is full, apart so the room's path saves nothing
 fun object_append_grown(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = grow_full(doc, v);
+    val err_room: err[allocator.Error] = grow_full(doc, v, $size_of(Member));
     if (sel err_room.err) { ret err_room; }
     val count: usize = len_of(v);
     v.data.members[count] = Member{key: make_string(key, key_len), v: child};
