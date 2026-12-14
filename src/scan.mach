@@ -1,14 +1,14 @@
 # the parser's cursor and the readers of its scalar tokens
 
 use json.error.JsonError;
+use json.pool.Pool;
 use json.value.BOOL;
-use json.value.Member;
-use json.value.NULL;
 use json.value.NUMBER;
 use json.value.Payload;
 use json.value.STRING;
-use json.value.Span;
 use json.value.Value;
+use json.value.make_null;
+use json.value.tag_of;
 use std.allocator;
 use std.math.ieee;
 use std.math.ieee.scale;
@@ -23,23 +23,24 @@ use std.types.size.usize;
 use std.types.string.str;
 
 # the parser's cursor, and the stack every open container gathers its members on
-# until it closes and can allocate exactly; an array's members carry no key
+# until it closes and can take its block at its exact size; an array's member
+# is one value, an object's two, its key and then its value
 # ---
 # src:   the input
 # len:   the input's byte length
 # pos:   the next byte to read
 # alloc: the allocator the stack comes from
-# tree:  the document arena's allocator, which every container comes from
-# stack: the gathered members, nil until the first one
-# top:   the members in use
-# cap:   the stack's capacity in members
+# tree:  the document's pool, which every container comes from
+# stack: the gathered values, nil until the first one
+# top:   the values in use
+# cap:   the stack's capacity in values
 pub rec Parser {
     src:   *u8;
     len:   usize;
     pos:   usize;
     alloc: *allocator.Allocator;
-    tree:  *allocator.Allocator;
-    stack: *Member;
+    tree:  *Pool;
+    stack: *Value;
     top:   usize;
     cap:   usize;
 }
@@ -71,7 +72,7 @@ pub fun parse_null(p: *Parser, out: *Value) err[JsonError] {
         ret syntax_at(p.pos);
     }
     p.pos = p.pos + 4;
-    @out  = Value{kind: NULL};
+    @out  = make_null();
     ret err[JsonError].ok{};
 }
 
@@ -82,7 +83,7 @@ pub fun parse_bool(p: *Parser, out: *Value) err[JsonError] {
             ret syntax_at(p.pos);
         }
         p.pos = p.pos + 4;
-        @out  = Value{kind: BOOL, flag: 1};
+        @out  = Value{tag: tag_of(BOOL, 1, 0)};
         ret err[JsonError].ok{};
     }
 
@@ -91,7 +92,7 @@ pub fun parse_bool(p: *Parser, out: *Value) err[JsonError] {
         ret syntax_at(p.pos);
     }
     p.pos = p.pos + 5;
-    @out  = Value{kind: BOOL};
+    @out  = Value{tag: BOOL::u64};
     ret err[JsonError].ok{};
 }
 
@@ -241,7 +242,7 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
         # the digits wrap as an i64 would
         var n: i64 = d:~i64;
         if (neg) { n = 0 - n; }
-        @out = Value{kind: NUMBER, data: Payload{int: n}};
+        @out = Value{tag: NUMBER::u64, data: Payload{int: n}};
         ret err[JsonError].ok{};
     }
 
@@ -261,7 +262,7 @@ pub fun parse_number(p: *Parser, out: *Value) err[JsonError] {
     or (neg) {
         bits = bits | SIGN;
     }
-    @out = Value{kind: NUMBER, flag: 1, data: Payload{float: bits:~f64}};
+    @out = Value{tag: tag_of(NUMBER, 1, 0), data: Payload{float: bits:~f64}};
     ret err[JsonError].ok{};
 }
 
@@ -302,6 +303,6 @@ pub fun parse_string(p: *Parser, out: *Value) err[JsonError] {
     var slen:     usize;
     val err_scan: err[JsonError] = scan_string(p, ?s, ?slen);
     if (sel err_scan.err) { ret err_scan; }
-    @out = Value{kind: STRING, data: Payload{text: Span{at: s, len: slen}}};
+    @out = Value{tag: tag_of(STRING, 0, slen), data: Payload{text: s}};
     ret err[JsonError].ok{};
 }

@@ -1,0 +1,128 @@
+# the storage a document's containers live in: chunks taken from the caller's
+# allocator, handed out by an inline bump and released together
+
+use std.allocator;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+# a chunk's header, ahead of the bytes it hands out
+# ---
+# prev: the chunk taken before this one, nil for the first
+# size: the chunk's whole size in bytes, header included, as it was acquired
+rec Chunk {
+    prev: *Chunk;
+    size: usize;
+}
+
+val HEADER: usize = 16;
+
+# the smallest chunk taken when no hint asks for more
+val MIN_CHUNK: usize = 4096;
+
+# a bump over the newest chunk, every chunk on a list released at once
+#
+# every block is a multiple of eight bytes and starts eight-aligned.
+# ---
+# alloc: the allocator every chunk comes from
+# cur:   the next free byte of the newest chunk
+# end:   one past the newest chunk's last byte
+# last:  the newest chunk, nil while nothing is held
+# hint:  the bytes the next chunk should hold at least, as the input suggests
+pub rec Pool {
+    alloc: *allocator.Allocator;
+    cur:   usize;
+    end:   usize;
+    last:  *Chunk;
+    hint:  usize;
+}
+
+# make an empty pool that holds nothing until its first take
+pub fun init(p: *Pool, alloc: *allocator.Allocator) {
+    p.alloc = alloc;
+    p.cur   = 0;
+    p.end   = 0;
+    p.last  = nil;
+    p.hint  = 0;
+}
+
+# ask the next chunk to hold at least bytes, as an input of known size suggests
+#
+# a hint is a preference: a chunk the allocator refuses at the hinted size is
+# asked for again at the size the block needs.
+pub fun hint(p: *Pool, bytes: usize) {
+    p.hint = bytes;
+}
+
+# a block of bytes, a multiple of eight, from the newest chunk or a new one
+#[inline("always")]
+pub fun take(p: *Pool, bytes: usize) res[ptr, allocator.Error] {
+    if (bytes <= p.end - p.cur) {
+        val at: usize = p.cur;
+        p.cur = at + bytes;
+        ret res[ptr, allocator.Error].ok{at::ptr};
+    }
+    ret take_chunk(p, bytes);
+}
+
+# a block from a new chunk, twice the newest one or the hint and never less
+# than the block
+fun take_chunk(p: *Pool, bytes: usize) res[ptr, allocator.Error] {
+    if (bytes > ~(0::usize) - HEADER - MIN_CHUNK) { ret res[ptr, allocator.Error].err{allocator.Error.overflow{}}; }
+    val need: usize = bytes + HEADER;
+    var size: usize = MIN_CHUNK;
+    if (p.last != nil && p.last.size <= ~(0::usize) / 2) { size = p.last.size * 2; }
+    if (p.hint > size)                                   { size = p.hint; }
+    if (need > size)                                     { size = need; }
+    p.hint = 0;
+
+    var got: res[ptr, allocator.Error] = allocator.allocate_raw(p.alloc, size, HEADER);
+    if (sel got.err && size > need) {
+        size = need;
+        got  = allocator.allocate_raw(p.alloc, size, HEADER);
+    }
+    if (sel got.err) { ret got; }
+    val c: *Chunk = got.ok::*Chunk;
+    c.prev = p.last;
+    c.size = size;
+    p.last = c;
+    val at: usize = c::usize + HEADER;
+    p.cur = at + bytes;
+    p.end = c::usize + size;
+    ret res[ptr, allocator.Error].ok{at::ptr};
+}
+
+# grow the newest block in place from old to grown bytes, when it ends at the
+# bump and the chunk has the room
+# ---
+# ret: whether it grew; false leaves the pool as it was
+pub fun extend(p: *Pool, block: ptr, old: usize, grown: usize) bool {
+    if (block::usize + old != p.cur) { ret false; }
+    if (grown - old > p.end - p.cur) { ret false; }
+    p.cur = block::usize + grown;
+    ret true;
+}
+
+# release every chunk, leaving the pool empty and ready to take again
+#
+# every chunk is released even when one release fails.
+# ---
+# ret: ok, or the first refusal the allocator reported
+pub fun release(p: *Pool) err[allocator.Error] {
+    var first: err[allocator.Error] = err[allocator.Error].ok{};
+    var c:     *Chunk               = p.last;
+    for (c != nil) {
+        val prev: *Chunk               = c.prev;
+        val done: err[allocator.Error] = allocator.deallocate_raw(p.alloc, c::ptr, c.size, HEADER);
+        if (sel done.err && sel first.ok) { first = done; }
+        c = prev;
+    }
+    p.cur  = 0;
+    p.end  = 0;
+    p.last = nil;
+    p.hint = 0;
+    ret first;
+}

@@ -309,6 +309,8 @@ $if (capability.HOSTED) {
     #[testing]
     use json.value.value_is_float;
     #[testing]
+    use json.value.value_kind;
+    #[testing]
     use json.value.value_number;
     #[testing]
     use json.write.write_value;
@@ -467,7 +469,7 @@ $if (capability.HOSTED) {
         var doc: Document = res_parse.ok;
         fin { dnit(?doc); }
         val pv: Value = doc.root;
-        if (pv.kind != NUMBER) { ret false; }
+        if (value_kind(?pv) != NUMBER) { ret false; }
         var got: f64 = 0.0;
         if (value_is_float(?pv)) { got = value_float(?pv); }
         or                       { got = value_number(?pv)::f64; }

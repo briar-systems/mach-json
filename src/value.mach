@@ -1,7 +1,8 @@
 # the parsed value tree and the accessors over it
 
+use json.pool;
 use std.allocator;
-use std.allocator.arena;
+use std.memory.raw_copy;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -19,53 +20,28 @@ pub val STRING: Kind = 3;
 pub val ARRAY:  Kind = 4;
 pub val OBJECT: Kind = 5;
 
-# a string's bytes
-# ---
-# at:  the first byte, not null-terminated
-# len: the byte length
-pub rec Span {
-    at:  str;
-    len: usize;
-}
+# where a value's tag keeps its length: a string's bytes, a container's members
+val LEN_SHIFT: u64 = 16;
 
-# an array's elements
-# ---
-# at:    the elements, nil until the first
-# count: the elements in use
-# cap:   the elements the storage holds
-pub rec Items {
-    at:    *Value;
-    count: usize;
-    cap:   usize;
-}
-
-# an object's members, each key beside its value in one block
-# ---
-# at:    the members, nil until the first
-# count: the members in use
-# cap:   the members the storage holds
-pub rec Members {
-    at:    *Member;
-    count: usize;
-    cap:   usize;
-}
+# the longest string or container a value holds, 2^48 - 1
+pub val MAX_LEN: usize = 0xFFFFFFFFFFFF;
 
 # what a value holds, read through the case its kind selects
 # ---
 # int:     an integer NUMBER
 # float:   a float NUMBER
-# text:    a STRING
-# items:   an ARRAY
-# members: an OBJECT
+# text:    a STRING's first byte, not null-terminated
+# items:   an ARRAY's elements, nil while it has none
+# members: an OBJECT's members, nil while it has none
 pub uni Payload {
     int:     i64;
     float:   f64;
-    text:    Span;
-    items:   Items;
-    members: Members;
+    text:    str;
+    items:   *Value;
+    members: *Member;
 }
 
-# a JSON value, parsed or built
+# a JSON value, parsed or built, sixteen bytes
 #
 # the fields are the library's layout, not its interface, and may change in
 # any release: read a value through the value_* accessors and build one with
@@ -75,45 +51,75 @@ pub uni Payload {
 # a parsed string's text is the RAW on-wire bytes between the quotes, escapes
 # intact and pointing into the input (use value_string_decode for logical
 # bytes). object keys point into the input the same way.
+#
+# a container's storage is a block in its document's pool: a usize holding
+# the members the block has room for, then the members.
 # ---
-# kind: type discriminator (NULL, BOOL, NUMBER, STRING, ARRAY, OBJECT)
-# flag: for a BOOL, 1 if true; for a NUMBER, 1 if parsed as a float (had a
-#       fraction or exponent), selecting data.float over data.int
-# data: the payload kind selects
+# tag:  the kind in bits 0 to 7; a flag in bits 8 to 15, for a BOOL 1 if true
+#       and for a NUMBER 1 if parsed as a float (had a fraction or exponent),
+#       selecting data.float over data.int; and in bits 16 up a STRING's byte
+#       length or a container's member count
+# data: the payload the kind selects
 pub rec Value {
-    kind: Kind;
-    flag: u8;
+    tag:  u64;
     data: Payload;
 }
 
-# an object member: its value and the key it is stored under
+# an object member: the key it is stored under, a STRING, and its value
 # ---
-# v:       the member's value
-# key:     the key bytes, not null-terminated
-# key_len: the key's byte length
+# key: the member's key
+# v:   the member's value
 pub rec Member {
-    v:       Value;
-    key:     str;
-    key_len: usize;
+    key: Value;
+    v:   Value;
 }
 
-# a JSON document: a root value and the arena every container under it lives in
+# a value's tag from its kind, flag and length
+#[inline("always")]
+pub fun tag_of(kind: Kind, flag: u8, len: usize) u64 {
+    ret kind::u64 | (flag::u64 << 8) | (len::u64 << LEN_SHIFT);
+}
+
+#[inline("always")]
+fun flag_of(v: *Value) u8 {
+    ret (v.tag >> 8)::u8;
+}
+
+# a string's byte length or a container's member count
+#[inline("always")]
+pub fun len_of(v: *Value) usize {
+    ret (v.tag >> LEN_SHIFT)::usize;
+}
+
+#[inline("always")]
+fun set_len(v: *Value, len: usize) {
+    v.tag = (v.tag & 0xFFFF) | (len::u64 << LEN_SHIFT);
+}
+
+# the members a container's block has room for, 0 while it has none
+#[inline("always")]
+fun cap_of(at: ptr) usize {
+    if (at == nil) { ret 0; }
+    ret ((at::usize - 8)::*usize)[0];
+}
+
+# a JSON document: a root value and the pool every container under it lives in
 #
 # a document owns its tree. every array and object storage block a document's
-# values hold comes from its arena, so the whole tree is released at once by
-# dnit, and a value belongs to the document whose arena holds its storage: it
+# values hold comes from its pool, so the whole tree is released at once by
+# dnit, and a value belongs to the document whose pool holds its storage: it
 # cannot outlive that document or be released alone. scalars and strings hold
 # no storage of their own (a string borrows its bytes). the fields are the
 # library's layout and may change in any release: reach the root through
 # document_root. a document may be moved, as out of parse's result, but two
-# live copies would share one arena, so only one may be used and released.
+# live copies would share one pool, so only one may be used and released.
 # ---
-# arena: the document's container storage, drawn from the allocator it was
-#        made with
-# root:  the document's top value
+# pool: the document's container storage, drawn from the allocator it was
+#       made with
+# root: the document's top value
 pub rec Document {
-    arena: arena.Arena;
-    root:  Value;
+    pool: pool.Pool;
+    root: Value;
 }
 
 # make an empty document whose root is null
@@ -122,14 +128,13 @@ pub rec Document {
 # empty or scalar document holds no memory.
 # ---
 # doc:   the document to initialize
-# alloc: the allocator the document's arena draws its chunks from, which must
+# alloc: the allocator the document's pool draws its chunks from, which must
 #        outlive the document
 # ret:   ok, or `invalid` for a nil document or allocator
 pub fun document_init(doc: *Document, alloc: *allocator.Allocator) err[allocator.Error] {
-    if (doc == nil) { ret err[allocator.Error].err{allocator.Error.invalid{}}; }
-    val err_arena: err[allocator.Error] = arena.init(?doc.arena, alloc, 0);
-    if (sel err_arena.err) { ret err_arena; }
-    doc.root = Value{kind: NULL};
+    if (doc == nil || alloc == nil) { ret err[allocator.Error].err{allocator.Error.invalid{}}; }
+    pool.init(?doc.pool, alloc);
+    doc.root = make_null();
     ret err[allocator.Error].ok{};
 }
 
@@ -147,50 +152,61 @@ pub fun document_root(doc: *Document) *Value {
 # ret: ok, or the first refusal the allocator reported while taking its chunks
 #      back
 pub fun dnit(doc: *Document) err[allocator.Error] {
-    doc.root = Value{kind: NULL};
-    ret arena.dnit(?doc.arena);
+    doc.root = make_null();
+    ret pool.release(?doc.pool);
+}
+
+# a container block with room for cap members of size bytes each, its room
+# recorded ahead of the members
+# ---
+# ret: the first member's address
+#[inline("always")]
+pub fun take_block(doc: *Document, size: usize, cap: usize) res[ptr, allocator.Error] {
+    val got: res[ptr, allocator.Error] = pool.take(?doc.pool, 8 + cap * size);
+    if (sel got.err) { ret got; }
+    val at: *usize = got.ok::*usize;
+    at[0] = cap;
+    ret res[ptr, allocator.Error].ok{(at::usize + 8)::ptr};
 }
 
 # grow a container's storage to hold cap members
 #
-# the storage comes from the document's arena and grows in place when it is
-# the arena's newest block. a refusal leaves the value exactly as it was. a
+# the storage comes from the document's pool and grows in place when it is
+# the pool's newest block. a refusal leaves the value exactly as it was. a
 # container already holding cap or more is left alone.
 # ---
 # doc: the document the container belongs to
 # v:   an array or object
 # cap: the members the storage must hold
-# ret: ok, or the allocator's refusal
+# ret: ok, `overflow` past MAX_LEN members, or the allocator's refusal
 pub fun reserve(doc: *Document, v: *Value, cap: usize) err[allocator.Error] {
-    var alloc:     allocator.Allocator;
-    val err_alloc: err[allocator.Error] = arena.allocator(?alloc, ?doc.arena);
-    if (sel err_alloc.err) { ret err_alloc; }
-    if (v.kind == ARRAY) {
-        val old: usize = v.data.items.cap;
-        if (cap <= old) { ret err[allocator.Error].ok{}; }
-        val moved: res[*Value, allocator.Error] = allocator.reallocate[Value](?alloc, v.data.items.at, old, cap);
-        if (sel moved.err) { ret err[allocator.Error].err{moved.err}; }
-        v.data.items.at  = moved.ok;
-        v.data.items.cap = cap;
+    val kind: Kind = value_kind(v);
+    if (kind != ARRAY && kind != OBJECT) { ret err[allocator.Error].ok{}; }
+    var size: usize = $size_of(Value);
+    if (kind == OBJECT) { size = $size_of(Member); }
+    val at:  ptr   = v.data.items::ptr;
+    val old: usize = cap_of(at);
+    if (cap <= old)    { ret err[allocator.Error].ok{}; }
+    if (cap > MAX_LEN) { ret err[allocator.Error].err{allocator.Error.overflow{}}; }
+    if (at != nil && pool.extend(?doc.pool, (at::usize - 8)::ptr, 8 + old * size, 8 + cap * size)) {
+        ((at::usize - 8)::*usize)[0] = cap;
         ret err[allocator.Error].ok{};
     }
-    if (v.kind != OBJECT) { ret err[allocator.Error].ok{}; }
-    val old: usize = v.data.members.cap;
-    if (cap <= old) { ret err[allocator.Error].ok{}; }
-    val moved: res[*Member, allocator.Error] = allocator.reallocate[Member](?alloc, v.data.members.at, old, cap);
-    if (sel moved.err) { ret err[allocator.Error].err{moved.err}; }
-    v.data.members.at  = moved.ok;
-    v.data.members.cap = cap;
+    val got: res[ptr, allocator.Error] = take_block(doc, size, cap);
+    if (sel got.err) { ret err[allocator.Error].err{got.err}; }
+    raw_copy(got.ok, at, len_of(v) * size);
+    v.data.items = got.ok::*Value;
     ret err[allocator.Error].ok{};
 }
 
 # room for one more member, doubling the storage when it is full
 #[inline("always")]
-fun reserve_one(doc: *Document, v: *Value, count: usize, cap: usize) err[allocator.Error] {
+fun reserve_one(doc: *Document, v: *Value) err[allocator.Error] {
+    val count: usize = len_of(v);
+    val cap:   usize = cap_of(v.data.items::ptr);
     if (count < cap) { ret err[allocator.Error].ok{}; }
     var grown: usize = cap * 2;
-    if (cap == 0)    { grown = 4; }
-    or (grown < cap) { ret err[allocator.Error].err{allocator.Error.overflow{}}; }
+    if (cap == 0) { grown = 4; }
     ret reserve(doc, v, grown);
 }
 
@@ -204,10 +220,11 @@ fun reserve_one(doc: *Document, v: *Value, count: usize, cap: usize) err[allocat
 # child: the element
 # ret:   ok, or the allocator's refusal
 pub fun array_append(doc: *Document, v: *Value, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(doc, v, v.data.items.count, v.data.items.cap);
+    val err_room: err[allocator.Error] = reserve_one(doc, v);
     if (sel err_room.err) { ret err_room; }
-    v.data.items.at[v.data.items.count] = child;
-    v.data.items.count                  = v.data.items.count + 1;
+    val count: usize = len_of(v);
+    v.data.items[count] = child;
+    set_len(v, count + 1);
     ret err[allocator.Error].ok{};
 }
 
@@ -219,14 +236,15 @@ pub fun array_append(doc: *Document, v: *Value, child: Value) err[allocator.Erro
 # doc:     the document the object belongs to
 # v:       an object, from object_init or parse
 # key:     the member's key bytes, not null-terminated
-# key_len: the key's byte length
+# key_len: the key's byte length, at most MAX_LEN
 # child:   the member's value
 # ret:     ok, or the allocator's refusal
 pub fun object_append(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
-    val err_room: err[allocator.Error] = reserve_one(doc, v, v.data.members.count, v.data.members.cap);
+    val err_room: err[allocator.Error] = reserve_one(doc, v);
     if (sel err_room.err) { ret err_room; }
-    v.data.members.at[v.data.members.count] = Member{v: child, key: key, key_len: key_len};
-    v.data.members.count                    = v.data.members.count + 1;
+    val count: usize = len_of(v);
+    v.data.members[count] = Member{key: make_string(key, key_len), v: child};
+    set_len(v, count + 1);
     ret err[allocator.Error].ok{};
 }
 
@@ -239,13 +257,13 @@ pub fun object_append(doc: *Document, v: *Value, key: str, key_len: usize, child
 # doc:     the document the object belongs to
 # v:       an object, from object_init or parse
 # key:     the member's key bytes, not null-terminated
-# key_len: the key's byte length
+# key_len: the key's byte length, at most MAX_LEN
 # child:   the member's value
 # ret:     ok, or the allocator's refusal from growing
 pub fun object_set(doc: *Document, v: *Value, key: str, key_len: usize, child: Value) err[allocator.Error] {
     val index: opt[usize] = find_index(v, key, key_len);
     if (sel index.none) { ret object_append(doc, v, key, key_len, child); }
-    v.data.members.at[index.some].v = child;
+    v.data.members[index.some].v = child;
     ret err[allocator.Error].ok{};
 }
 
@@ -260,45 +278,46 @@ fun span_equals(a: str, alen: usize, b: str, blen: usize) bool {
 }
 
 # the kind of a value: NULL, BOOL, NUMBER, STRING, ARRAY or OBJECT
+#[inline("always")]
 pub fun value_kind(v: *Value) Kind {
-    ret v.kind;
+    ret v.tag::u8;
 }
 
 # check if a value is null
 pub fun value_is_null(v: *Value) bool {
-    ret v.kind == NULL;
+    ret value_kind(v) == NULL;
 }
 
 # check if a value is a boolean
 pub fun value_is_bool(v: *Value) bool {
-    ret v.kind == BOOL;
+    ret value_kind(v) == BOOL;
 }
 
 # check if a value is a number
 pub fun value_is_number(v: *Value) bool {
-    ret v.kind == NUMBER;
+    ret value_kind(v) == NUMBER;
 }
 
 # check if a value is a string
 pub fun value_is_string(v: *Value) bool {
-    ret v.kind == STRING;
+    ret value_kind(v) == STRING;
 }
 
 # check if a value is an array
 pub fun value_is_array(v: *Value) bool {
-    ret v.kind == ARRAY;
+    ret value_kind(v) == ARRAY;
 }
 
 # check if a value is an object
 pub fun value_is_object(v: *Value) bool {
-    ret v.kind == OBJECT;
+    ret value_kind(v) == OBJECT;
 }
 
 # get the boolean value
 # ---
 # ret: true for a true BOOL, false for anything else
 pub fun value_bool(v: *Value) bool {
-    ret v.kind == BOOL && v.flag != 0;
+    ret value_kind(v) == BOOL && flag_of(v) != 0;
 }
 
 # whether a NUMBER value was parsed as a float
@@ -306,7 +325,7 @@ pub fun value_bool(v: *Value) bool {
 # true for a number with a fraction or exponent, false for an integer-looking
 # number; selects whether to read it with value_float or value_number.
 pub fun value_is_float(v: *Value) bool {
-    ret v.kind == NUMBER && v.flag != 0;
+    ret value_kind(v) == NUMBER && flag_of(v) != 0;
 }
 
 # get the integer value of an integer NUMBER
@@ -314,7 +333,7 @@ pub fun value_is_float(v: *Value) bool {
 # meaningful when the number was parsed as an integer (value_is_float is false);
 # read a float number with value_float. anything else reads as 0.
 pub fun value_number(v: *Value) i64 {
-    if (v.kind != NUMBER || v.flag != 0) { ret 0; }
+    if (value_kind(v) != NUMBER || flag_of(v) != 0) { ret 0; }
     ret v.data.int;
 }
 
@@ -324,8 +343,8 @@ pub fun value_number(v: *Value) i64 {
 # widened to f64 for an integer number, so it is defined for any NUMBER.
 # anything else reads as 0.
 pub fun value_float(v: *Value) f64 {
-    if (v.kind != NUMBER) { ret 0.0; }
-    if (v.flag != 0)      { ret v.data.float; }
+    if (value_kind(v) != NUMBER) { ret 0.0; }
+    if (flag_of(v) != 0)         { ret v.data.float; }
     ret v.data.int::f64;
 }
 
@@ -339,20 +358,20 @@ pub fun value_float(v: *Value) f64 {
 # ret: pointer to the first byte of the raw string content, nil when v is not
 #      a string
 pub fun value_string(v: *Value, len: *usize) *u8 {
-    if (v.kind != STRING) {
+    if (value_kind(v) != STRING) {
         @len = 0;
         ret nil;
     }
-    @len = v.data.text.len;
-    ret v.data.text.at::*u8;
+    @len = len_of(v);
+    ret v.data.text::*u8;
 }
 
 # get the number of children (array elements or object entries)
 #
 # 0 for a scalar.
 pub fun value_count(v: *Value) usize {
-    if (v.kind == ARRAY)  { ret v.data.items.count; }
-    if (v.kind == OBJECT) { ret v.data.members.count; }
+    val kind: Kind = value_kind(v);
+    if (kind == ARRAY || kind == OBJECT) { ret len_of(v); }
     ret 0;
 }
 
@@ -363,8 +382,9 @@ pub fun value_count(v: *Value) usize {
 # index: zero-based index
 # ret:   the child Value, or none past the last child or when v is a scalar
 pub fun value_get(v: *Value, index: usize) opt[*Value] {
-    if (v.kind == ARRAY && index < v.data.items.count)    { ret opt[*Value].some{?v.data.items.at[index]}; }
-    if (v.kind == OBJECT && index < v.data.members.count) { ret opt[*Value].some{?v.data.members.at[index].v}; }
+    val kind: Kind = value_kind(v);
+    if (kind == ARRAY && index < len_of(v))  { ret opt[*Value].some{?v.data.items[index]}; }
+    if (kind == OBJECT && index < len_of(v)) { ret opt[*Value].some{?v.data.members[index].v}; }
     ret opt[*Value].none{};
 }
 
@@ -376,8 +396,8 @@ pub fun value_get(v: *Value, index: usize) opt[*Value] {
 # index: zero-based index
 # ret:   the key, or none past the last entry or when v is not an object
 pub fun value_key(v: *Value, index: usize) opt[str] {
-    if (v.kind != OBJECT || index >= v.data.members.count) { ret opt[str].none{}; }
-    ret opt[str].some{v.data.members.at[index].key};
+    if (value_kind(v) != OBJECT || index >= len_of(v)) { ret opt[str].none{}; }
+    ret opt[str].some{v.data.members[index].key.data.text};
 }
 
 # get the byte length of an object key by index
@@ -385,8 +405,8 @@ pub fun value_key(v: *Value, index: usize) opt[str] {
 # index: zero-based index
 # ret:   key length in bytes, or 0 if out of bounds
 pub fun value_key_len(v: *Value, index: usize) usize {
-    if (v.kind != OBJECT || index >= v.data.members.count) { ret 0; }
-    ret v.data.members.at[index].key_len;
+    if (value_kind(v) != OBJECT || index >= len_of(v)) { ret 0; }
+    ret len_of(?v.data.members[index].key);
 }
 
 # find the first object member under a key (linear search)
@@ -399,19 +419,20 @@ pub fun value_key_len(v: *Value, index: usize) usize {
 # ret:     the member's value, or none when no member has that key or v is not
 #          an object
 pub fun value_find(v: *Value, key: str, key_len: usize) opt[*Value] {
-    if (v.kind != OBJECT) { ret opt[*Value].none{}; }
+    if (value_kind(v) != OBJECT) { ret opt[*Value].none{}; }
     val index: opt[usize] = find_index(v, key, key_len);
     if (sel index.none) { ret opt[*Value].none{}; }
-    ret opt[*Value].some{?v.data.members.at[index.some].v};
+    ret opt[*Value].some{?v.data.members[index.some].v};
 }
 
 # the index of the first member of an object under key
 fun find_index(v: *Value, key: str, key_len: usize) opt[usize] {
-    val members: Members = v.data.members;
+    val members: *Member = v.data.members;
+    val count:   usize   = len_of(v);
     var i:       usize   = 0;
-    for (i < members.count) {
-        val m: *Member = ?members.at[i];
-        if (span_equals(m.key, m.key_len, key, key_len)) { ret opt[usize].some{i}; }
+    for (i < count) {
+        val k: *Value = ?members[i].key;
+        if (span_equals(k.data.text, len_of(k), key, key_len)) { ret opt[usize].some{i}; }
         i = i + 1;
     }
     ret opt[usize].none{};
@@ -419,24 +440,24 @@ fun find_index(v: *Value, key: str, key_len: usize) opt[usize] {
 
 # a null value
 pub fun make_null() Value {
-    ret Value{kind: NULL};
+    ret Value{tag: NULL::u64};
 }
 
 # a boolean value
 # ---
 # b: 1 for true, 0 for false
 pub fun make_bool(b: bool) Value {
-    ret Value{kind: BOOL, flag: b::u8};
+    ret Value{tag: tag_of(BOOL, b::u8, 0)};
 }
 
 # an integer number value
 pub fun make_number(n: i64) Value {
-    ret Value{kind: NUMBER, data: Payload{int: n}};
+    ret Value{tag: NUMBER::u64, data: Payload{int: n}};
 }
 
 # a float number value
 pub fun make_float(f: f64) Value {
-    ret Value{kind: NUMBER, flag: 1, data: Payload{float: f}};
+    ret Value{tag: tag_of(NUMBER, 1, 0), data: Payload{float: f}};
 }
 
 # a string value over bytes the caller keeps alive
@@ -445,17 +466,18 @@ pub fun make_float(f: f64) Value {
 # escapes.
 # ---
 # s:    the string bytes, not null-terminated
-# slen: their byte length
+# slen: their byte length, at most MAX_LEN
+#[inline("always")]
 pub fun make_string(s: str, slen: usize) Value {
-    ret Value{kind: STRING, data: Payload{text: Span{at: s, len: slen}}};
+    ret Value{tag: tag_of(STRING, 0, slen), data: Payload{text: s}};
 }
 
 # an empty array, filled with array_append
 pub fun array_init() Value {
-    ret Value{kind: ARRAY};
+    ret Value{tag: ARRAY::u64};
 }
 
 # an empty object, filled with object_append or object_set
 pub fun object_init() Value {
-    ret Value{kind: OBJECT};
+    ret Value{tag: OBJECT::u64};
 }
