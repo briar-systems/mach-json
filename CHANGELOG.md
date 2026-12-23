@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** `MAX_LEN` is a `u64`, where it was a `usize`. The value does not fit a 32-bit `usize`, so the module did not build for a 32-bit target.
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+
 ## [0.4.0] - 2026-12-14
 
 ### Changed
