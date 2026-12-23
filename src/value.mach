@@ -24,7 +24,7 @@ pub val OBJECT: Kind = 5;
 val LEN_SHIFT: u64 = 16;
 
 # the longest string or container a value holds, 2^48 - 1
-pub val MAX_LEN: usize = 0xFFFFFFFFFFFF;
+pub val MAX_LEN: u64 = 0xFFFFFFFFFFFF;
 
 # what a value holds, read through the case its kind selects
 # ---
