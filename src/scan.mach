@@ -1,5 +1,6 @@
 # the parser's cursor and the readers of its scalar tokens
 
+use json.buffer.bytes_until;
 use json.error.JsonError;
 use json.pool.Pool;
 use json.value.BOOL;
@@ -277,20 +278,15 @@ pub fun parse_string(p: *Parser, out: *Value) err[JsonError] {
     val start: usize = p.pos + 1;
     var pos:   usize = start;
 
-    for (pos < len) {
-        val c: u8 = src[pos];
-        if (c == '"') {
+    for {
+        pos = bytes_until(src, pos, len, '"', '\\');
+        if (pos >= len) { ret syntax_at(len); }
+        if (src[pos] == '"') {
             @out  = Value{tag: tag_of(STRING, 0, pos - start), data: Payload{text: (src::usize + start)::str}};
             p.pos = pos + 1;
             ret err[JsonError].ok{};
         }
-        if (c == '\\') {
-            if (pos + 1 >= len) { ret syntax_at(pos); }
-            pos = pos + 2;
-            cnt;
-        }
-        pos = pos + 1;
+        if (pos + 1 >= len) { ret syntax_at(pos); }
+        pos = pos + 2;
     }
-
-    ret syntax_at(len);
 }

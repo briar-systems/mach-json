@@ -1,5 +1,7 @@
 # a counting byte buffer, and the byte comparison the tests share
 
+use std.math.bits;
+use std.memory;
 use std.system.capability;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -24,6 +26,47 @@ pub fun bufw_put(b: *BufWriter, c: u8) {
     b.pos = b.pos + 1;
 }
 
+# append n bytes to a BufWriter, counting them whether or not they fit
+#
+# the bytes may overlap the buffer, so a string can be decoded where it stands.
+# ---
+# b: the counting buffer
+# p: the first byte
+# n: how many
+pub fun bufw_put_n(b: *BufWriter, p: *u8, n: usize) {
+    if (b.pos < b.cap) {
+        var fits: usize = b.cap - b.pos;
+        if (fits > n) { fits = n; }
+        memory.move[u8](?b.data[b.pos], p, fits);
+    }
+    b.pos = b.pos + n;
+}
+
+# the first index from i on that holds either of two bytes, or n when none does
+# ---
+# s: the bytes
+# i: where to start
+# n: where to end
+# a: one byte to stop at
+# b: the other, which may be the same
+#[inline("always")]
+pub fun bytes_until(s: *u8, i: usize, n: usize, a: u8, b: u8) usize {
+    # a word at a time: a byte that matches becomes zero, and the lowest marked
+    # byte is always a true match
+    val ones: u64   = 0x0101010101010101;
+    var at:   usize = i;
+    for (at + 8 <= n) {
+        val w:   u64 = ((?s[at])::*u64)[0];
+        val x:   u64 = w ^ (ones * a::u64);
+        val y:   u64 = w ^ (ones * b::u64);
+        val hit: u64 = (((x - ones) & ~x) | ((y - ones) & ~y)) & (ones << 7);
+        if (hit != 0) { ret at + (bits.ctz(hit) / 8)::usize; }
+        at = at + 8;
+    }
+    for (at < n && s[at] != a && s[at] != b) { at = at + 1; }
+    ret at;
+}
+
 $if (capability.HOSTED) {
     # whether buf[0..n) equals the nul-terminated want
     #[testing]
@@ -34,5 +77,29 @@ $if (capability.HOSTED) {
             i = i + 1;
         }
         ret want[n] == 0;
+    }
+}
+
+# the word and the byte loop agree wherever the byte stands, next to bytes one bit away from it
+test bytes_until__finds_the_first_at_every_offset {
+    var i: usize = 0;
+    for (i < 24) {
+        var buf: [24]u8;
+        var k:   usize = 0;
+        for (k < 24) {
+            buf[k] = '"' ^ 1;
+            if (k % 3 == 0) { buf[k] = '\\' ^ 0x80; }
+            k = k + 1;
+        }
+        if (bytes_until(?buf[0], i, 24, '"', '\\') != 24) { ret 1; }
+
+        buf[i] = '\\';
+        if (bytes_until(?buf[0], 0, 24, '"', '\\') != i) { ret 2; }
+        if (i > 0) {
+            buf[i - 1] = '"';
+            if (bytes_until(?buf[0], 0, 24, '"', '\\') != i - 1) { ret 3; }
+        }
+        if (bytes_until(?buf[0], i, 24, '"', '\\') != i) { ret 4; }
+        i = i + 1;
     }
 }

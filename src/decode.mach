@@ -2,6 +2,8 @@
 
 use json.buffer.BufWriter;
 use json.buffer.bufw_put;
+use json.buffer.bufw_put_n;
+use json.buffer.bytes_until;
 use json.error.JsonError;
 use json.value.Value;
 use json.value.value_string;
@@ -53,9 +55,15 @@ pub fun value_string_decode(v: *Value, buf: *u8, len: usize) res[usize, JsonErro
 fun decode_bytes(b: *BufWriter, s: *u8, slen: usize) err[JsonError] {
     var i: usize = 0;
     for (i < slen) {
-        val res_decode_unit: res[usize, JsonError] = decode_unit(b, s, i, slen);
-        if (sel res_decode_unit.err) { ret err[JsonError].err{res_decode_unit.err}; }
-        i = res_decode_unit.ok;
+        # the bytes up to the next escape are the text itself
+        val run: usize = i;
+        i = bytes_until(s, i, slen, '\\', '\\');
+        bufw_put_n(b, ?s[run], i - run);
+        if (i == slen) { brk; }
+
+        val res_decode_escape: res[usize, JsonError] = decode_escape(b, s, i, slen);
+        if (sel res_decode_escape.err) { ret err[JsonError].err{res_decode_escape.err}; }
+        i = res_decode_escape.ok;
     }
     ret err[JsonError].ok{};
 }
@@ -64,20 +72,15 @@ fun malformed(at: usize) res[usize, JsonError] {
     ret res[usize, JsonError].err{JsonError.syntax{at}};
 }
 
-# decode one unit of `s` starting at `i` -- a verbatim byte or an escape sequence
-# -- writing the logical bytes into b and returning the next byte index.
+# decode the escape sequence of `s` starting at `i`, writing the logical bytes
+# into b and returning the next byte index.
 # ---
 # b:    the counting buffer to decode into
 # s:    the raw string bytes
-# i:    the byte index to decode
+# i:    the index of the escape's backslash
 # slen: the byte length of s
 # ret:  the index of the next byte, or syntax at the malformed escape
-fun decode_unit(b: *BufWriter, s: *u8, i: usize, slen: usize) res[usize, JsonError] {
-    val c: u8 = s[i];
-    if (c != '\\') {
-        bufw_put(b, c);
-        ret res[usize, JsonError].ok{i + 1};
-    }
+fun decode_escape(b: *BufWriter, s: *u8, i: usize, slen: usize) res[usize, JsonError] {
     if (i + 1 >= slen) { ret malformed(i); }
     val e: u8 = s[i + 1];
     if (e == '"') {
