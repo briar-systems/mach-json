@@ -9,6 +9,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-31
+
 ### Changed
 
 - Parsing and decoding a long string look for its end and its escapes a word at a time, and decoding copies what is between escapes whole (#45, in part).
